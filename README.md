@@ -74,6 +74,22 @@ Or with Make:
 make up
 ```
 
+## Updating an existing deployment
+
+After updating the checkout, run `make deploy`. It builds all application images
+before replacing running containers, then waits for services to start (and for
+the FTP healthcheck). Persistent data and live settings remain in their volumes.
+Schedule the update between FTP transfers: recreating FTP disconnects clients.
+
+The locally built `ftp`, `catalog`, and `live` services use `pull_policy: build`,
+so ordinary `docker compose up -d` also builds current sources. `docker compose
+restart` only restarts the existing containers and does **not** deploy code
+changes. Do not use `--no-build` for an update unless the build has just succeeded.
+
+On the first deployment with live activity tracking, `/live` returns 503 until
+an actual FTP upload selects a competition, or an administrator pins one through
+`/admin/live`. Later deployments preserve the previous automatic selection.
+
 ## Firewall / cloud security group
 
 Open these inbound TCP ports:

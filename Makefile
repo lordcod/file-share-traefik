@@ -1,4 +1,4 @@
-.PHONY: init up down logs ps config
+.PHONY: init up deploy down logs ps config
 
 init:
 	cp -n .env.example .env || true
@@ -7,6 +7,11 @@ init:
 
 up:
 	docker compose up -d --build
+
+# Finish all builds before replacing any running service.
+deploy:
+	docker compose build
+	docker compose up -d --no-build --wait
 
 down:
 	docker compose down
