@@ -1,3 +1,11 @@
 .env
 data/*
 !data/.gitkeep
+private/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.qa-venv/
+.deploy/
+__pycache__/
+*.py[cod]

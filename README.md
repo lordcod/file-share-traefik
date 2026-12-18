@@ -1,5 +1,29 @@
 # SwimTab file publications behind Traefik
 
+## SwimTab Panel
+
+**[panel.swimtab.ru](https://panel.swimtab.ru)** — закрытая панель управления
+публикациями и FTP-доступами. В одном `docker-compose.yml` работают
+`http`, `ftp`, `catalog`, `panel-api` и `panel-web`; публичные результаты
+обслуживаются отдельно от административного API.
+
+- **Главный администратор** входит с теми же `FTP_USER` и `FTP_PASSWORD`, что
+  используются основным FTP-подключением Splash. Эта учётная запись сохраняет
+  полные FTP-права внутри корня публикаций и защищена от изменения в панели.
+- Новые пользователи создаются в SQLite с Argon2id-хешами паролей; для них
+  применяется матрица разрешений на создание, замену, папки, удаление и
+  переименование. Поддерживаются любой год и все серии независимо.
+- Публикации и события считываются из настоящего каталога и журнала;
+  вымышленные данные есть только в явно включённом режиме `?demo=1`.
+- **Новые FTP-пользователи требуют FTPS.** Пока не задан действующий TLS
+  сертификат, их вход закрыт; старый FTP-пользователь продолжает работать.
+- База находится в `private/panel-state/` (вне опубликованных файлов),
+  ежедневные проверенные копии — в `private/panel-backups/`.
+
+Практические сведения по запуску и восстановлению —
+[операционная документация](docs/panel-operations.md). Интерфейс — в `desk/`,
+серверная часть — в `backend/`, общая ACL-политика — в `shared/`.
+
 ## SwimTab competition catalog
 
 The `catalog` service scans `data/<year>/<series>/<code>/index.html` every
@@ -53,6 +77,7 @@ HTTP_ORIGIN_HOST=origin.files.example.com
 FTP_USER=ftpdeploy
 FTP_PASSWORD=use-a-strong-password
 FTP_PASV_ADDRESS=203.0.113.10
+PANEL_HOST=panel.swimtab.ru
 ```
 
 Start the stack:
@@ -174,4 +199,8 @@ To route SFTP through Traefik TCP instead of direct `ports`, Traefik needs a ded
 - `./data` is ignored by Git except for `.gitkeep`.
 - nginx mounts `./data` read-only.
 - FTP writes into the same `./data` directory.
-- This FTP configuration has `ssl_enable=NO`, matching the original playbook. For sensitive uploads over the public Internet, prefer SFTP or enable FTPS explicitly.
+- The legacy Splash account retains plaintext FTP compatibility; dedicated
+  managed FTP accounts enforce TLS on both control and data channels. Set
+  `FTP_TLS_CERTFILE=/tls/fullchain.pem` and
+  `FTP_TLS_KEYFILE=/tls/privkey.pem` when trusted certificate files exist in
+  `private/ftp-tls/`. Do not disable managed-account TLS on a public server.

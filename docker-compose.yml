@@ -44,7 +44,9 @@ services:
     # Rebuild local sources even when `up` is run without --build.
     pull_policy: build
     build:
-      context: ./ftp
+      # Shared ACL engine is used by both FTP and FastAPI.
+      context: .
+      dockerfile: ftp/Dockerfile
 
     container_name: file-share-ftp
     restart: unless-stopped
@@ -52,15 +54,25 @@ services:
     network_mode: host
 
     environment:
-      FTP_USER: ${FTP_USER}
-      FTP_PASSWORD: ${FTP_PASSWORD}
+      # The existing unrestricted FTP login is also the primary Panel admin.
+      # Managed users have separate ACL rules; never restrict this legacy login.
+      FTP_USER: ${FTP_USER:?FTP_USER must be configured}
+      FTP_PASSWORD: ${FTP_PASSWORD:?FTP_PASSWORD must be configured}
       FTP_ROOT: /srv/ftp
       FTP_PASSIVE_MIN_PORT: ${FTP_PASSIVE_MIN_PORT:-40000}
       FTP_PASSIVE_MAX_PORT: ${FTP_PASSIVE_MAX_PORT:-40019}
       FTP_PASV_ADDRESS: ${FTP_PASV_ADDRESS}
+      PANEL_DATABASE: /state/panel.sqlite3
+      # Managed FTP logins require encrypted control/data traffic. Legacy
+      # FTP_USER remains compatible with unencrypted Splash clients.
+      PANEL_REQUIRE_TLS_FOR_MANAGED: "1"
+      FTP_TLS_CERTFILE: ${FTP_TLS_CERTFILE:-}
+      FTP_TLS_KEYFILE: ${FTP_TLS_KEYFILE:-}
 
     volumes:
       - ./data:/srv/ftp
+      - ./private/panel-state:/state
+      - ./private/ftp-tls:/tls:ro
 
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 21"]
@@ -79,9 +91,66 @@ services:
       - ./data:/srv/ftp:ro
       - catalog-data:/srv/catalog
 
+  panel-api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    environment:
+      PANEL_DATABASE: /state/panel.sqlite3
+      PANEL_PUBLIC_ROOT: /srv/ftp
+      PANEL_CATALOG_PATH: /srv/catalog/catalog.json
+      PANEL_ORIGIN: https://${PANEL_HOST:-panel.swimtab.ru}
+      PANEL_SECURE_COOKIE: "1"
+      # Existing FTP credentials provision the protected main administrator
+      # in SQLite as an Argon2id hash; no separate admin password is created.
+      FTP_USER: ${FTP_USER:?FTP_USER must be configured}
+      FTP_PASSWORD: ${FTP_PASSWORD:?FTP_PASSWORD must be configured}
+    volumes:
+      - ./private/panel-state:/state
+      - ./data:/srv/ftp:ro
+      - catalog-data:/srv/catalog:ro
+    networks:
+      - panel-internal
+    security_opt:
+      - no-new-privileges:true
+
+  panel-web:
+    build:
+      context: .
+      dockerfile: panel/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - panel-api
+    networks:
+      - proxy
+      - panel-internal
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=proxy"
+
+      - "traefik.http.routers.swimtab-panel.rule=Host(`${PANEL_HOST:-panel.swimtab.ru}`)"
+      - "traefik.http.routers.swimtab-panel.entrypoints=websecure"
+      - "traefik.http.routers.swimtab-panel.tls=true"
+      - "traefik.http.routers.swimtab-panel.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.swimtab-panel.service=swimtab-panel"
+
+      - "traefik.http.routers.swimtab-panel-http.rule=Host(`${PANEL_HOST:-panel.swimtab.ru}`)"
+      - "traefik.http.routers.swimtab-panel-http.entrypoints=web"
+      - "traefik.http.routers.swimtab-panel-http.middlewares=swimtab-panel-redirect"
+      - "traefik.http.routers.swimtab-panel-http.service=swimtab-panel"
+      - "traefik.http.middlewares.swimtab-panel-redirect.redirectscheme.scheme=https"
+      - "traefik.http.middlewares.swimtab-panel-redirect.redirectscheme.permanent=true"
+
+      - "traefik.http.services.swimtab-panel.loadbalancer.server.port=80"
+    security_opt:
+      - no-new-privileges:true
+
 volumes:
   catalog-data:
 
 networks:
   proxy:
     external: true
+  panel-internal:
+    internal: true

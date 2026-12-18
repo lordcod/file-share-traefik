@@ -1,0 +1,15 @@
+[Unit]
+Description=Nightly renewal check for SwimTab managed FTPS TLS certificate
+
+[Timer]
+# Check at night to avoid restarting FTP during a swimming competition.
+# An unchanged certificate never triggers a restart.
+OnCalendar=*-*-* 04:20:00
+AccuracySec=1min
+RandomizedDelaySec=5min
+# Do not catch up a missed nighttime run during an active daytime meet.
+Persistent=false
+Unit=spaceweb-panel-ftps-renew.service
+
+[Install]
+WantedBy=timers.target

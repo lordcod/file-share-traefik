@@ -1,0 +1,16 @@
+[Unit]
+Description=Create a consistent private backup of the SwimTab Panel database
+RequiresMountsFor=/root/file-share-traefik/private/panel-state
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/file-share-traefik
+ExecStart=/usr/bin/python3 /root/file-share-traefik/scripts/panel-backup.py --database /root/file-share-traefik/private/panel-state/panel.sqlite3 --destination /root/file-share-traefik/private/panel-backups --retain-days 14
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/root/file-share-traefik/private/panel-backups
+TimeoutStartSec=5min
+

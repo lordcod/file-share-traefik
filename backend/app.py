@@ -1,0 +1,529 @@
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import sqlite3
+import stat
+import time
+from threading import BoundedSemaphore
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from backend.db import allocate_id, database_path, sync_root_account, closing_db, write_transaction
+from backend.models import MAX_ID, AccessCheck, Login, PasswordReset, RuleCreate, RulePatch, UserCreate, UserPatch
+from backend.errors import PolicyValidationError, policy_response, response_error, validation_response
+from shared.acl import PASSWORD_HASHER, audit, check_access, normalize_path, utc_now, validate_rule, verify_password
+
+SESSION_SECONDS = 12 * 60 * 60
+LOGIN_WINDOW = 5 * 60
+COOKIE = "swimtab_session"
+MAX_BODY_BYTES = 65536
+
+
+class LimitedRequestBody:
+    """Bound JSON request bodies even when Content-Length is absent."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PATCH", "PUT", "DELETE"}:
+            await self.app(scope, receive, send)
+            return
+        chunks = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > MAX_BODY_BYTES:
+                await response_error(413, "Request too large")(scope, receive, send)
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        delivered = False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def public_user(row, root_id):
+    return {
+        "id": row["id"], "username": row["username"], "display_name": row["display_name"],
+        "role": row["role"], "active": bool(row["active"]), "created_at": row["created_at"],
+        "is_root": row["id"] == root_id,
+    }
+
+
+def public_rule(row):
+    result = dict(row)
+    result["permissions"] = json.loads(row["permissions"])
+    return result
+
+
+def valid_competition(entry):
+    """Validate the exact catalog shape consumed by desk/src/catalog.ts."""
+    if not isinstance(entry, dict):
+        return False
+    try:
+        year, series, code = entry["id"].split("/")
+        if not re.fullmatch(r"[0-9]{4}", year) or normalize_path("/" + entry["id"]) != "/" + entry["id"]:
+            return False
+        if type(entry["year"]) is not int or entry["year"] != int(year):
+            return False
+        if entry["series"] != series or entry["code"] != code:
+            return False
+        if not isinstance(entry["title"], str) or not isinstance(entry["url"], str):
+            return False
+        if not isinstance(entry["sessionDates"], list) or not all(isinstance(d, str) for d in entry["sessionDates"]):
+            return False
+        if entry["sourceUpdatedAtLocal"] is not None and not isinstance(entry["sourceUpdatedAtLocal"], str):
+            return False
+        # Reject malformed Unicode before JSON serialization to the browser.
+        json.dumps(entry, ensure_ascii=False).encode("utf-8")
+        return True
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
+def error(status, detail):
+    raise HTTPException(status_code=status, detail=detail)
+
+
+def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=None, origin=None, trust_proxy=None):
+    db_path = str(db_path or database_path())
+    public_root = Path(public_root or os.getenv("PANEL_PUBLIC_ROOT", "/srv/ftp"))
+    catalog_path = Path(catalog_path or os.getenv("PANEL_CATALOG_PATH", "/srv/catalog/catalog.json"))
+    secure_cookie = os.getenv("PANEL_SECURE_COOKIE", "1") != "0" if secure_cookie is None else secure_cookie
+    origin = origin or os.getenv("PANEL_ORIGIN", "https://panel.swimtab.ru")
+    trust_proxy = os.getenv("PANEL_TRUST_PROXY", "0") == "1" if trust_proxy is None else trust_proxy
+    password_slots = BoundedSemaphore(2)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.root_id, app.state.root_username = await run_in_threadpool(sync_root_account, db_path)
+        app.state.dummy_hash = await run_in_threadpool(PASSWORD_HASHER.hash, secrets.token_urlsafe(32))
+        yield
+
+    app = FastAPI(title="SwimTab Panel", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        return validation_response(exc)
+
+    @app.exception_handler(PolicyValidationError)
+    async def policy_error(request, exc):
+        return policy_response(exc)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request, exc):
+        return response_error(exc.status_code, exc.detail if isinstance(exc.detail, str) else "Ошибка запроса.",
+                              headers=exc.headers)
+
+    @app.exception_handler(sqlite3.Error)
+    async def database_error(request, exc):
+        busy = getattr(exc, "sqlite_errorcode", None) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+        return response_error(503, "Database busy" if busy else "Database unavailable",
+                              headers={"Retry-After": "2"})
+
+    @app.middleware("http")
+    async def security_headers(request, call_next):
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            request_origin = request.headers.get("origin")
+            if request_origin is not None and request_origin != origin:
+                return response_error(403, "Origin forbidden")
+            if request.headers.get("sec-fetch-site") == "cross-site":
+                return response_error(403, "Cross-site request forbidden")
+            try:
+                content_length = int(request.headers.get("content-length", "0"))
+            except ValueError:
+                return response_error(400, "Invalid content length")
+            if content_length > MAX_BODY_BYTES or content_length < 0:
+                return response_error(413, "Request too large")
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    app.add_middleware(LimitedRequestBody)
+
+    def connection():
+        with closing_db(db_path) as conn:
+            yield conn
+
+    def request_ip(request):
+        # Enable only when the API is isolated and the trusted reverse proxy
+        # overwrites X-Real-IP. Never consume a client-controlled XFF chain.
+        if trust_proxy:
+            raw = request.headers.get("X-Real-IP", "")
+            try:
+                return str(ipaddress.ip_address(raw))
+            except ValueError:
+                pass
+        return request.client.host if request.client else ""
+
+    def password_work(function, *args):
+        if not password_slots.acquire(blocking=False):
+            error(429, "Authentication service busy")
+        try:
+            return function(*args)
+        finally:
+            password_slots.release()
+
+    def panel_audit(conn, request, username, operation, path="", detail="", allowed=True):
+        return audit(conn, username, operation, path, allowed=allowed, detail=detail,
+                     ip=request_ip(request), source="panel")
+
+    def get_session(request: Request, conn=Depends(connection)):
+        token = request.cookies.get(COOKIE, "")
+        if not token or len(token) > 128:
+            error(401, "Authentication required")
+        row = conn.execute(
+            """SELECT u.*, s.csrf_token, s.token_hash FROM sessions s JOIN users u ON u.id=s.user_id
+               WHERE s.token_hash=? AND s.expires_at>? AND u.active=1 AND u.role!='ftp'""",
+            (digest(token), int(time.time())),
+        ).fetchone()
+        if row is None:
+            error(401, "Authentication required")
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            csrf = request.headers.get("X-CSRF-Token", "")
+            if not csrf or not hmac.compare_digest(csrf.encode("utf-8"), row["csrf_token"].encode("utf-8")):
+                error(403, "Invalid CSRF token")
+        return row
+
+    def admin(user=Depends(get_session)):
+        if user["role"] != "admin":
+            error(403, "Administrator required")
+        return user
+
+    def fetch_user(conn, user_id):
+        row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        if row is None:
+            error(404, "User not found")
+        return row
+
+    def fetch_rule(conn, rule_id):
+        row = conn.execute("SELECT * FROM rules WHERE id=?", (rule_id,)).fetchone()
+        if row is None:
+            error(404, "Rule not found")
+        return row
+
+    def validate_policy(scope, pattern, permissions, effect):
+        try:
+            return validate_rule(scope, pattern, permissions, effect)
+        except ValueError as exc:
+            raise PolicyValidationError(str(exc)) from None
+
+    @app.get("/api/health")
+    def health(conn=Depends(connection)):
+        conn.execute("SELECT id FROM users LIMIT 1").fetchone()
+        return {"status": "ok"}
+
+    @app.post("/api/auth/login")
+    def login(payload: Login, request: Request, response: Response, conn=Depends(connection)):
+        username = payload.username.strip()
+        now = int(time.time())
+        buckets = [("ip:" + digest(request_ip(request)), 60), ("account:" + digest(username.casefold()), 8)]
+        with write_transaction(conn):
+            conn.execute("DELETE FROM login_attempts WHERE attempted_at<=?", (now - LOGIN_WINDOW,))
+            if any(conn.execute("SELECT count(*) FROM login_attempts WHERE bucket=?", (b,)).fetchone()[0] >= cap
+                   for b, cap in buckets):
+                error(429, "Too many login attempts")
+            conn.executemany("INSERT INTO login_attempts(bucket,attempted_at) VALUES(?,?)",
+                             [(b, now) for b, _ in buckets])
+        user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+        eligible = user is not None and user["active"] and user["role"] != "ftp"
+        valid = password_work(verify_password, user["password_hash"] if eligible else app.state.dummy_hash, payload.password)
+        if not (eligible and valid):
+            panel_audit(conn, request, username, "login", allowed=False, detail="Invalid credentials")
+            error(401, "Invalid credentials")
+        token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        with write_transaction(conn):
+            # A concurrent password reset/deactivation must not mint a stale session.
+            current = fetch_user(conn, user["id"])
+            if not current["active"] or current["role"] == "ftp" or current["password_hash"] != user["password_hash"]:
+                error(401, "Invalid credentials")
+            conn.execute("DELETE FROM sessions WHERE expires_at<=?", (now,))
+            old_token = request.cookies.get(COOKIE, "")
+            if old_token and len(old_token) <= 128:
+                conn.execute("DELETE FROM sessions WHERE token_hash=?", (digest(old_token),))
+            conn.execute("INSERT INTO sessions VALUES(?,?,?,?)", (digest(token), user["id"], csrf, now + SESSION_SECONDS))
+            conn.execute("DELETE FROM login_attempts WHERE bucket=?", (buckets[1][0],))
+            panel_audit(conn, request, user["username"], "login")
+        response.set_cookie(COOKIE, token, max_age=SESSION_SECONDS, secure=secure_cookie,
+                            httponly=True, samesite="strict", path="/")
+        return {"user": public_user(current, app.state.root_id), "csrf_token": csrf}
+
+    @app.get("/api/auth/me")
+    def me(user=Depends(get_session)):
+        return {"user": public_user(user, app.state.root_id), "csrf_token": user["csrf_token"]}
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request, response: Response, user=Depends(get_session), conn=Depends(connection)):
+        with write_transaction(conn):
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (user["token_hash"],))
+            panel_audit(conn, request, user["username"], "logout")
+        response.delete_cookie(COOKIE, path="/", secure=secure_cookie, httponly=True, samesite="strict")
+        return {"ok": True}
+
+    @app.get("/api/users")
+    def users(user=Depends(get_session), conn=Depends(connection)):
+        return [public_user(row, app.state.root_id) for row in conn.execute("SELECT * FROM users ORDER BY username")]
+
+    @app.post("/api/users", status_code=201)
+    def create_user(payload: UserCreate, request: Request, actor=Depends(admin), conn=Depends(connection)):
+        if payload.username.casefold() in {app.state.root_username.casefold(), "anonymous"}:
+            error(409, "Username reserved for the primary administrator")
+        password = payload.password or secrets.token_urlsafe(24)
+        encoded = password_work(PASSWORD_HASHER.hash, password)
+        try:
+            with write_transaction(conn):
+                user_id = allocate_id(conn, "users")
+                conn.execute(
+                    "INSERT INTO users(id,username,display_name,password_hash,role,active,created_at) VALUES(?,?,?,?,?,?,?)",
+                    (user_id, payload.username, payload.display_name, encoded, payload.role, int(payload.active), utc_now()),
+                )
+                row = fetch_user(conn, user_id)
+                panel_audit(conn, request, actor["username"], "user.create", detail=f"User {row['username']} created")
+        except sqlite3.IntegrityError:
+            error(409, "Username already exists")
+        result = public_user(row, app.state.root_id)
+        if payload.password is None:
+            result["password"] = password
+        return result
+
+    @app.patch("/api/users/{user_id}")
+    def patch_user(payload: UserPatch, request: Request, user_id: int = PathParam(gt=0, le=MAX_ID),
+                   actor=Depends(admin), conn=Depends(connection)):
+        if user_id == app.state.root_id:
+            error(409, "Primary administrator is managed through FTP_USER and FTP_PASSWORD")
+        changes = payload.model_dump(exclude_none=True)
+        if not changes:
+            error(422, "No changes")
+        with write_transaction(conn):
+            old = fetch_user(conn, user_id)
+            active = changes.get("active", old["active"])
+            role = changes.get("role", old["role"])
+            if old["role"] == "ftp" and role != "ftp" and conn.execute(
+                "SELECT 1 FROM rules WHERE user_id=? LIMIT 1", (user_id,)
+            ).fetchone():
+                error(409, "Remove FTP rules before changing role")
+            if old["role"] == "admin" and old["active"] and (not active or role != "admin"):
+                count = conn.execute("SELECT count(*) FROM users WHERE role='admin' AND active=1").fetchone()[0]
+                if count <= 1:
+                    error(409, "At least one active administrator must remain")
+            conn.execute("UPDATE users SET display_name=?, role=?, active=? WHERE id=?",
+                         (changes.get("display_name", old["display_name"]), role, int(active), user_id))
+            if role != old["role"] or bool(active) != bool(old["active"]):
+                conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            panel_audit(conn, request, actor["username"], "user.update", detail=f"User {old['username']} updated")
+            row = fetch_user(conn, user_id)
+        return public_user(row, app.state.root_id)
+
+    @app.post("/api/users/{user_id}/reset-password")
+    def reset_password(request: Request, user_id: int = PathParam(gt=0, le=MAX_ID), payload: PasswordReset | None = None,
+                       actor=Depends(admin), conn=Depends(connection)):
+        if user_id == app.state.root_id:
+            error(409, "Primary administrator password is managed through FTP_PASSWORD")
+        supplied = payload.password if payload else None
+        password = supplied or secrets.token_urlsafe(24)
+        encoded = password_work(PASSWORD_HASHER.hash, password)
+        with write_transaction(conn):
+            row = fetch_user(conn, user_id)
+            conn.execute("UPDATE users SET password_hash=? WHERE id=?", (encoded, user_id))
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            panel_audit(conn, request, actor["username"], "user.password_reset", detail=f"Password reset for {row['username']}")
+        return {"ok": True, **({"password": password} if supplied is None else {})}
+
+    @app.delete("/api/users/{user_id}")
+    def delete_user(request: Request, user_id: int = PathParam(gt=0, le=MAX_ID),
+                    actor=Depends(admin), conn=Depends(connection)):
+        if user_id == app.state.root_id:
+            error(409, "Primary administrator is managed through FTP_USER and FTP_PASSWORD")
+        if user_id == actor["id"]:
+            error(409, "Cannot delete own account")
+        with write_transaction(conn):
+            old = fetch_user(conn, user_id)
+            conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+            panel_audit(conn, request, actor["username"], "user.delete", detail=f"User {old['username']} deleted")
+        return {"ok": True}
+
+    @app.get("/api/rules")
+    def rules(user=Depends(get_session), conn=Depends(connection)):
+        return [public_rule(row) for row in conn.execute("SELECT * FROM rules ORDER BY id")]
+
+    @app.post("/api/rules", status_code=201)
+    def create_rule(payload: RuleCreate, request: Request, actor=Depends(admin), conn=Depends(connection)):
+        if payload.user_id == app.state.root_id:
+            error(409, "Primary administrator has unrestricted FTP access")
+        permissions = payload.permissions.model_dump()
+        scope = validate_policy(payload.scope_prefix, payload.pattern, permissions, payload.effect)
+        with write_transaction(conn):
+            account = fetch_user(conn, payload.user_id)
+            if account["role"] != "ftp":
+                error(409, "Only FTP users may have FTP rules")
+            rule_id = allocate_id(conn, "rules")
+            conn.execute(
+                "INSERT INTO rules(id,user_id,scope_prefix,pattern,effect,permissions,created_at) VALUES(?,?,?,?,?,?,?)",
+                (rule_id, payload.user_id, scope, payload.pattern, payload.effect, json.dumps(permissions), utc_now()),
+            )
+            panel_audit(conn, request, actor["username"], "rule.create", scope, f"Rule {rule_id} for {account['username']}")
+            row = fetch_rule(conn, rule_id)
+        return public_rule(row)
+
+    @app.patch("/api/rules/{rule_id}")
+    def patch_rule(payload: RulePatch, request: Request, rule_id: int = PathParam(gt=0, le=MAX_ID),
+                   actor=Depends(admin), conn=Depends(connection)):
+        changes = payload.model_dump(exclude_none=True)
+        if not changes:
+            error(422, "No changes")
+        with write_transaction(conn):
+            old = public_rule(fetch_rule(conn, rule_id))
+            if old["user_id"] == app.state.root_id:
+                error(409, "Primary administrator has unrestricted FTP access")
+            if fetch_user(conn, old["user_id"])["role"] != "ftp":
+                error(409, "Only FTP users may have FTP rules")
+            merged = {**old, **changes}
+            scope = validate_policy(merged["scope_prefix"], merged["pattern"], merged["permissions"], merged["effect"])
+            conn.execute("UPDATE rules SET scope_prefix=?, pattern=?, permissions=?, effect=? WHERE id=?",
+                         (scope, merged["pattern"], json.dumps(merged["permissions"]), merged["effect"], rule_id))
+            panel_audit(conn, request, actor["username"], "rule.update", scope, f"Rule {rule_id} updated")
+            row = fetch_rule(conn, rule_id)
+        return public_rule(row)
+
+    @app.delete("/api/rules/{rule_id}")
+    def delete_rule(request: Request, rule_id: int = PathParam(gt=0, le=MAX_ID), actor=Depends(admin), conn=Depends(connection)):
+        with write_transaction(conn):
+            old = fetch_rule(conn, rule_id)
+            if old["user_id"] == app.state.root_id:
+                error(409, "Primary administrator has unrestricted FTP access")
+            conn.execute("DELETE FROM rules WHERE id=?", (rule_id,))
+            panel_audit(conn, request, actor["username"], "rule.delete", old["scope_prefix"], f"Rule {rule_id} deleted")
+        return {"ok": True}
+
+    @app.get("/api/audit")
+    def list_audit(limit: int = Query(100, ge=1, le=1000), before_id: int | None = Query(None, gt=0, le=MAX_ID),
+                   include_tests: bool = False,
+                   user=Depends(get_session), conn=Depends(connection)):
+        if include_tests and user["role"] != "admin":
+            error(403, "Administrator required")
+        rows = conn.execute(
+            """SELECT * FROM audit WHERE (? IS NULL OR id<?)
+               AND (? OR NOT (
+                   substr(username,1,10)='smokeftps_'
+                   OR substr(path,1,16)='/.swimtab-smoke-'
+                   OR instr(path,'/SWIMTAB_TEST_')>0
+                   OR substr(coalesce(target_path,''),1,16)='/.swimtab-smoke-'
+                   OR instr(coalesce(target_path,''),'/SWIMTAB_TEST_')>0
+                   OR (source='panel' AND operation IN (
+                       'user.create','user.update','user.delete','user.password_reset',
+                       'rule.create','rule.update','rule.delete'
+                   ) AND (instr(coalesce(detail,''),'smokeftps_')>0
+                          OR instr(coalesce(detail,''),'SWIMTAB_TEST_')>0))
+               )) ORDER BY id DESC LIMIT ?""",
+            (before_id, before_id, int(include_tests), limit),
+        )
+        return [{**dict(row), "allowed": bool(row["allowed"])} for row in rows]
+
+    @app.get("/api/publications")
+    def publications(user=Depends(get_session)):
+        try:
+            with catalog_path.open("rb") as stream:
+                raw = stream.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                raise ValueError("Catalog too large")
+            data = json.loads(raw)
+            if (not isinstance(data, dict) or data.get("schemaVersion") != 1
+                    or not isinstance(data.get("generatedAt"), str)
+                    or not isinstance(data.get("competitions"), list)
+                    or not all(valid_competition(entry) for entry in data["competitions"])):
+                raise ValueError("Invalid catalog")
+            data["generatedAt"].encode("utf-8")
+        except (OSError, ValueError):
+            error(503, "Catalog unavailable")
+        return data
+
+    @app.get("/api/files")
+    def files(path: str = Query("/", max_length=2048), user=Depends(get_session)):
+        try:
+            path = normalize_path(path)
+        except ValueError:
+            error(422, "Invalid path")
+        try:
+            root = public_root.resolve()
+            folder = root
+            for part in path.strip("/").split("/") if path != "/" else []:
+                folder = folder / part
+                if folder.is_symlink() or (hasattr(folder, "is_junction") and folder.is_junction()):
+                    error(404, "Directory not found")
+            folder.resolve().relative_to(root)
+            if not folder.is_dir():
+                error(404, "Directory not found")
+            entries = []
+            for item in folder.iterdir():
+                if item.name.startswith(".") or item.is_symlink() or (hasattr(item, "is_junction") and item.is_junction()):
+                    continue
+                try:
+                    item_path = normalize_path(path.rstrip("/") + "/" + item.name)
+                    info = item.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        kind = "directory"
+                    elif stat.S_ISREG(info.st_mode):
+                        kind = "file"
+                    else:
+                        continue
+                except (OSError, ValueError):
+                    continue
+                entries.append({"name": item.name, "path": item_path, "type": kind,
+                                "size": info.st_size if kind == "file" else None,
+                                "modified_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()})
+                if len(entries) > 10000:
+                    error(413, "Directory too large")
+        except (OSError, ValueError):
+            error(404, "Directory not found")
+        return {"path": path, "files": sorted(entries, key=lambda x: (x["type"] != "directory", x["name"].casefold()))}
+
+    @app.post("/api/access/check")
+    def access_check(payload: AccessCheck, user=Depends(get_session), conn=Depends(connection)):
+        try:
+            path = normalize_path(payload.path)
+            if payload.target_path is not None:
+                target = normalize_path(payload.target_path)
+            else:
+                target = None
+        except ValueError:
+            error(422, "Invalid path")
+        if payload.username == app.state.root_username:
+            return {"allowed": path != "/" and (payload.operation != "rename" or target not in {None, "/"})}
+        allowed = check_access(conn, payload.username, payload.operation, payload.path, payload.target_path)
+        return {"allowed": allowed}
+
+    return app
+
+
+app = create_app()
+

@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync validated Traefik TLS certificate to SwimTab managed FTPS
+RequiresMountsFor=/root/file-share-traefik/private/ftp-tls /opt/traefik/acme.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/file-share-traefik
+ExecStart=/usr/bin/python3 /root/file-share-traefik/scripts/sync-ftp-tls.py --acme /opt/traefik/acme.json --domain panel.swimtab.ru --destination /root/file-share-traefik/private/ftp-tls --reload-ftp
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=2min
+

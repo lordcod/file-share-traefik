@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily verified SwimTab Panel SQLite backup
+
+[Timer]
+OnCalendar=*-*-* 04:50:00
+AccuracySec=5min
+RandomizedDelaySec=5min
+Persistent=true
+Unit=spaceweb-panel-backup.service
+
+[Install]
+WantedBy=timers.target
