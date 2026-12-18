@@ -3,7 +3,6 @@
 init:
 	cp -n .env.example .env || true
 	mkdir -p data
-	cp -n www/index.html data/index.html || true
 
 up:
 	docker compose up -d --build
@@ -23,4 +22,4 @@ ps:
 	docker compose ps
 
 config:
-	docker compose config
+	docker compose config --quiet

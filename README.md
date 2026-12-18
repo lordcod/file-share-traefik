@@ -1,12 +1,4 @@
-# FTP + HTTPS file share behind existing Traefik
-
-## Live redirect and administration
-
-`/live` redirects to the competition with the most active FTP upload minutes
-over the last 24 hours. `/admin/live` allows manual pinning or returning to
-automatic selection. Configure separate `LIVE_ADMIN_USER` and
-`LIVE_ADMIN_PASSWORD` environment values to enable the protected admin page.
-See [live operation and deployment](docs/live.md).
+# SwimTab file publications behind Traefik
 
 ## SwimTab competition catalog
 
@@ -15,6 +7,8 @@ The `catalog` service scans `data/<year>/<series>/<code>/index.html` every
 session dates and source update time from SPLASH HTML without changing uploads.
 The static SwimTab homepage can fetch this JSON at runtime, including from a
 different origin. Catalog state persists in the `catalog-data` Docker volume.
+Nginx rejects direct requests for dotfiles (for example `/.env` and
+`/.bash_history`) anywhere in the publication tree.
 
 See [the version 1 integration contract](docs/catalog-contract.md) for the exact
 schema, missing-field handling, deployment commands and deletion semantics.
@@ -37,10 +31,10 @@ For a single-port upload protocol, prefer SFTP. An optional SFTP example is incl
 - Docker with the Compose plugin
 - Existing Traefik container
 - Traefik Docker provider enabled
-- Traefik attached to a Docker network, for example `proxy`
+- Traefik attached to the existing external Docker network `proxy`
 - Traefik entrypoints named `web` and `websecure`
-- Traefik certificate resolver matching `TRAEFIK_CERTRESOLVER`, for example `letsencrypt`
-- DNS `A`/`AAAA` record for `HTTP_HOST` pointing to the server
+- Traefik certificate resolver named `letsencrypt`
+- DNS for `HTTP_HOST` and `HTTP_ORIGIN_HOST` routed to the correct public / origin endpoints
 
 ## Setup
 
@@ -55,8 +49,7 @@ Edit `.env`:
 
 ```env
 HTTP_HOST=files.example.com
-TRAEFIK_NETWORK=proxy
-TRAEFIK_CERTRESOLVER=letsencrypt
+HTTP_ORIGIN_HOST=origin.files.example.com
 FTP_USER=ftpdeploy
 FTP_PASSWORD=use-a-strong-password
 FTP_PASV_ADDRESS=203.0.113.10
@@ -76,19 +69,34 @@ make up
 
 ## Updating an existing deployment
 
-After updating the checkout, run `make deploy`. It builds all application images
+After updating the checkout, run `make deploy`. It builds application images
 before replacing running containers, then waits for services to start (and for
-the FTP healthcheck). Persistent data and live settings remain in their volumes.
+the FTP healthcheck). Uploaded files and the catalog volume are preserved.
 Schedule the update between FTP transfers: recreating FTP disconnects clients.
 
-The locally built `ftp`, `catalog`, and `live` services use `pull_policy: build`,
+The locally built `ftp` and `catalog` services use `pull_policy: build`,
 so ordinary `docker compose up -d` also builds current sources. `docker compose
 restart` only restarts the existing containers and does **not** deploy code
 changes. Do not use `--no-build` for an update unless the build has just succeeded.
 
-On the first deployment with live activity tracking, `/live` returns 503 until
-an actual FTP upload selects a competition, or an administrator pins one through
-`/admin/live`. Later deployments preserve the previous automatic selection.
+**One-time cleanup for deployments from the old Live stack:** removing a service
+from Compose does not automatically stop an orphaned container. After confirming
+that the Compose project is named `file-share`, remove only its old Live container:
+
+```sh
+docker ps -aq \
+  --filter label=com.docker.compose.project=file-share \
+  --filter label=com.docker.compose.service=live \
+  | xargs -r docker rm -f
+```
+
+Do not use `docker compose down -v`: the `catalog-data` volume is persistent.
+The retired `live-data` volume may be retained temporarily for rollback. The
+optional SFTP service is a separate Compose overlay; using `--remove-orphans`
+without that overlay can inadvertently remove SFTP too.
+
+For the actual Space Web retirement on 18 December 2026, including deployment
+checks and rollback materials, see [the change record](docs/live-retirement-2026-12-18.md).
 
 ## Firewall / cloud security group
 
@@ -149,13 +157,15 @@ To route SFTP through Traefik TCP instead of direct `ports`, Traefik needs a ded
 ├── .env.example
 ├── ftp/
 │   ├── Dockerfile
-│   └── entrypoint.sh
+│   └── server.py
+├── catalog/
+│   ├── Dockerfile
+│   └── collector.py
 ├── nginx/
-│   └── default.conf
-├── www/
-│   └── index.html
-├── examples/
-│   └── traefik-static-sftp-entrypoint.yml
+│   ├── default.conf
+│   └── unavailable.html
+├── docs/
+│   └── catalog-contract.md
 └── Makefile
 ```
 
