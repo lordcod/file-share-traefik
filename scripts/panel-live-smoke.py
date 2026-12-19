@@ -60,6 +60,21 @@ def main():
     catalog_status, catalog, _ = get("/api/publications", cookie)
     assert catalog_status == 200 and isinstance(catalog.get("competitions"), list)
     assert catalog["competitions"], "Published competitions should be listed"
+    assert all("last_publisher" in competition and "last_published_at" in competition
+               for competition in catalog["competitions"]), "Last FTP publisher fields missing"
+    attributed = sum(bool(competition["last_publisher"]) for competition in catalog["competitions"])
+    assert all("last_changed_at" in competition and "last_change_id" in competition
+               and "last_changed_by" in competition for competition in catalog["competitions"]), \
+        "Last server-side FTP change fields missing"
+    changed = [competition for competition in catalog["competitions"] if competition["last_change_id"] is not None]
+    assert all(isinstance(competition["last_change_id"], int)
+               and competition["last_changed_at"] for competition in changed), \
+        "Server-side change sort metadata invalid"
+    audit_status, events, _ = get("/api/audit?limit=100", cookie)
+    assert audit_status == 200 and isinstance(events, list)
+    assert not any(event.get("source") == "ftp" and event.get("allowed") is True
+                   and event.get("operation") in {"list", "cwd", "read", "rename_from"}
+                   for event in events), "Technical FTP operations leaked into ordinary journal"
     assert get("/api/files?path=%2F", cookie)[0] == 200
     for competition in catalog["competitions"][:5]:
         path = "/" + competition["id"]
@@ -75,6 +90,8 @@ def main():
     assert get("/api/auth/me", cookie)[0] == 401, "Session was not revoked"
 
     print("Panel API: primary FTP credentials accepted as protected admin")
+    print(f"Last FTP publisher metadata: {attributed}/{len(catalog['competitions'])} competition(s) attributed")
+    print(f"Last FTP server changes: {len(changed)}/{len(catalog['competitions'])} competition(s) dated from audit")
     print("Session cookie: Secure, HttpOnly, SameSite=strict")
     print("Anonymous denial / protected API / catalog / root and publication files / logout: OK")
 

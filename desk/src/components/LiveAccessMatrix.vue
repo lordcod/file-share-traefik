@@ -11,7 +11,7 @@ const actions: { key: Operation; short: string; full: string }[] = [
   { key: 'replace', short: 'Заменить', full: 'Заменять существующие файлы' },
   { key: 'mkdir', short: 'Папка', full: 'Создавать папки' },
   { key: 'delete', short: 'Удалить', full: 'Удалять файлы и папки' },
-  { key: 'rename', short: 'Перенести', full: 'Переименовывать и перемещать' },
+  { key: 'rename', short: 'Перенести', full: 'Переименование и перенос между папками, доступными пользователю; проверяются права на исходный и целевой путь' },
 ]
 const roles = [{ value: 'ftp', title: 'FTP-публикатор' }, { value: 'viewer', title: 'Наблюдатель' }, { value: 'operator', title: 'Оператор' }, { value: 'admin', title: 'Администратор' }]
 const emptyPermissions = (): Permissions => ({ create: false, replace: false, mkdir: false, delete: false, rename: false })
@@ -34,11 +34,10 @@ const displayName = ref('')
 const password = ref('')
 const passwordVisible = ref(false)
 const copiedPassword = ref(false)
-const role = ref('ftp')
 const active = ref(true)
-const year = ref('*')
-const series = ref('*')
-const code = ref('*')
+const year = ref('')
+const series = ref('')
+const code = ref('')
 const prefix = ref('/')
 const pattern = ref('')
 const advanced = ref(false)
@@ -47,20 +46,21 @@ const permissions = ref<Permissions>(emptyPermissions())
 function canUseFtp(user: User) { return !user.is_root && user.role === 'ftp' && user.active !== false }
 const ruleUsers = computed(() => users.value.filter(canUseFtp))
 const allFtpUsers = computed(() => users.value.filter(u => !u.is_root && u.role === 'ftp'))
-const years = computed(() => [...new Set([...props.competitions.map(p => String(p.year)), ...(year.value === '*' ? [] : [year.value])])].sort().reverse())
-const seriesOptions = computed(() => [...new Set([...props.competitions.filter(p => year.value === '*' || String(p.year) === year.value).map(p => p.series), ...(series.value === '*' ? [] : [series.value])])].sort())
-const codeOptions = computed(() => [...new Set([...props.competitions.filter(p => (year.value === '*' || String(p.year) === year.value) && p.series === series.value).map(p => p.code), ...(code.value === '*' ? [] : [code.value])])].sort())
+const years = computed(() => [...new Set([...props.competitions.map(p => String(p.year)), ...(year.value && year.value !== '*' ? [year.value] : [])])].sort().reverse())
+const seriesOptions = computed(() => [...new Set([...props.competitions.filter(p => year.value === '*' || String(p.year) === year.value).map(p => p.series), ...(series.value && series.value !== '*' ? [series.value] : [])])].sort())
+const codeOptions = computed(() => [...new Set([...props.competitions.filter(p => (year.value === '*' || String(p.year) === year.value) && p.series === series.value).map(p => p.code), ...(code.value && code.value !== '*' ? [code.value] : [])])].sort())
 function changeYear(value: string) {
   year.value = value
-  if (series.value !== '*' && !props.competitions.some(p => (value === '*' || String(p.year) === value) && p.series === series.value)) series.value = '*'
-  code.value = '*'
+  series.value = ''
+  code.value = ''
 }
-function changeSeries(value: string) { series.value = value; code.value = '*' }
+function changeSeries(value: string) { series.value = value; code.value = '' }
 watch(open, (value) => { if (!value) { password.value = ''; passwordVisible.value = false; copiedPassword.value = false } })
 watch(password, () => { copiedPassword.value = false })
 
 function esc(value: string) { return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') }
 function scopeFromSelection() {
+  if (!year.value || !series.value || !code.value) throw new Error('Выберите год, серию и соревнование.')
   const y = year.value === '*' ? '[0-9]{4}' : esc(year.value)
   const s = series.value === '*' ? '[^/]+' : esc(series.value)
   const c = code.value === '*' || series.value === '*' ? '[^/]+' : esc(code.value)
@@ -90,9 +90,10 @@ function scopeLabel(rule: Rule) {
 }
 const rows = computed(() => users.value.flatMap(user => {
   const matching = user.is_root ? [] : rules.value.filter(rule => String(rule.user_id) === String(user.id))
-  return (matching.length ? matching : [null]).map(rule => ({
+  return (matching.length ? matching : [null]).map((rule, index) => ({
     id: rule ? 'rule-' + rule.id : 'user-' + user.id, user, rule,
-    name: user.display_name || user.username, scope: user.is_root ? 'Все публикации' : rule ? scopeLabel(rule) : canUseFtp(user) ? 'Нет правил' : 'FTP недоступен',
+    name: user.display_name || user.username, scope: user.is_root ? 'Все публикации' : rule ? scopeLabel(rule) : user.role === 'ftp' ? 'Нет прав' : 'FTP недоступен',
+    firstScope: index === 0,
   }))
 }))
 const matchingRows = computed(() => {
@@ -115,14 +116,13 @@ async function load(): Promise<void> {
   finally { loading.value = false }
 }
 onMounted(load)
-function beginRule(user?: User, rule?: Rule, operation?: Operation) {
-  if (busy.value || loading.value || error.value || (user && (user.is_root || user.role !== 'ftp'))) return
-  if (!rule && !ruleUsers.value.length) { beginUser(); return }
+function beginRule(user: User, rule?: Rule, operation?: Operation) {
+  if (busy.value || loading.value || error.value || user.is_root || user.role !== 'ftp' || (!rule && !canUseFtp(user))) return
   dialog.value = 'rule'; editRule.value = rule || null
-  userId.value = user ? String(user.id) : String(ruleUsers.value.find(u => u.role !== 'admin')?.id ?? ruleUsers.value[0]?.id ?? '')
+  userId.value = String(user.id)
   const decoded = rule ? decodeScope(rule) : null
   const focus = props.focusPublication
-  const initial = decoded || (!rule && focus ? [String(focus.year), focus.series, focus.code] : ['*', '*', '*'])
+  const initial = decoded || (!rule && focus ? [String(focus.year), focus.series, focus.code] : ['', '', ''])
   year.value = initial[0]!; series.value = initial[1]!; code.value = initial[2]!
   advanced.value = !!rule && !decoded
   prefix.value = rule?.scope_prefix || '/'
@@ -136,7 +136,7 @@ function beginUser(user?: User) {
   if (busy.value || loading.value || error.value || user?.is_root) return
   dialog.value = 'user'; editUser.value = user || null
   username.value = user?.username || ''; displayName.value = user?.display_name || ''
-  role.value = user?.role || 'ftp'; active.value = user?.active !== false; password.value = ''; passwordVisible.value = false
+  active.value = user?.active !== false; password.value = ''; passwordVisible.value = false
   formError.value = ''; open.value = true
 }
 function beginReset(user: User) {
@@ -169,7 +169,6 @@ function validateUser(): void {
   if (!name || [...name].length > 80 || /[\x00-\x1f]/.test(name)) throw new Error('Имя: введите от 1 до 80 символов без управляющих символов.')
   if (!editUser.value && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{2,63}$/.test(login)) throw new Error('Логин: от 3 до 64 символов, латиница, цифры, дефис или подчёркивание. Первый символ — буква или цифра.')
   if (!editUser.value && login.toLowerCase() === 'anonymous') throw new Error('Логин anonymous зарезервирован.')
-  if (!roles.some(r => r.value === role.value)) throw new Error('Выберите роль пользователя.')
   if (!editUser.value) validatePassword()
 }
 function validatePassword(): void {
@@ -227,12 +226,12 @@ async function save() {
       }
     } else if (dialog.value === 'user') {
       validateUser()
-      const body = { display_name: displayName.value.trim(), role: role.value, active: active.value }
+      const body = { display_name: displayName.value.trim(), active: active.value }
       if (editUser.value) {
         const updated = await api<User>('/users/' + editUser.value.id, 'PATCH', body)
         users.value = users.value.map(u => u.id === updated.id ? updated : u)
       } else {
-        const created = await api<User>('/users', 'POST', { ...body, username: username.value.trim(), password: password.value })
+        const created = await api<User>('/users', 'POST', { ...body, role: 'ftp', username: username.value.trim(), password: password.value })
         users.value = [...users.value, created]
         selectedId.value = 'user-' + created.id
         createdFtp = created.role === 'ftp'
@@ -250,7 +249,7 @@ async function save() {
     }
     open.value = false; password.value = ''
     await load()
-    notice.value = error.value ? 'Изменения сохранены, но список не удалось обновить.' : createdFtp ? 'Изменения сохранены. Нажмите на ячейку нового пользователя или «Добавить доступ», чтобы назначить права.' : 'Изменения сохранены'
+    notice.value = error.value ? 'Изменения сохранены, но список не удалось обновить.' : createdFtp ? 'Пользователь создан. Нажмите на ячейку в его строке, чтобы назначить права.' : 'Изменения сохранены'
   } catch (e) { formError.value = errorText(e) }
   finally { busy.value = false }
 }
@@ -264,8 +263,7 @@ async function save() {
         <div><h2 id="matrix-title">Матрица операций <span>{{ rows.length }}</span></h2><p>Каждая строка — пользователь и область доступа. Нажмите на ячейку, чтобы изменить правило.</p></div>
         <div class="matrix-actions">
           <button type="button" class="quiet-tool" :disabled="loading || busy" @click="load"><IconRefresh :size="16" :stroke="1.7" /> Обновить</button>
-          <button type="button" class="secondary-button" :disabled="busy || loading || !!error" @click="beginUser()"><IconPlus :size="16" /> Пользователь</button>
-          <button type="button" class="primary-button" :disabled="busy || loading || !!error" @click="beginRule()"><IconPlus :size="17" :stroke="1.8" /> Добавить доступ</button>
+          <button type="button" class="primary-button" :disabled="busy || loading || !!error" @click="beginUser()"><IconPlus :size="17" :stroke="1.8" /> Пользователь</button>
         </div>
       </div>
       <DialogRoot :open="open" @update:open="setDialogOpen">
@@ -273,20 +271,18 @@ async function save() {
           <DialogOverlay class="dialog-overlay" />
           <DialogContent class="dialog-panel add-rule-dialog">
             <div class="dialog-title-row"><DialogTitle class="dialog-title">{{ dialog === 'rule' ? (editRule ? 'Изменить доступ' : 'Новый доступ') : dialog === 'user' ? (editUser ? 'Учётная запись' : 'Новый пользователь') : dialog === 'reset' ? 'Сменить пароль' : dialog === 'delete-user' ? 'Удалить пользователя' : 'Удалить правило' }}</DialogTitle><DialogClose as-child><button class="icon-button" type="button" aria-label="Закрыть" :disabled="busy"><IconX :size="19" /></button></DialogClose></div>
-            <DialogDescription class="dialog-description">{{ dialog === 'rule' ? 'Выберите пользователя, область и разрешения.' : dialog === 'delete' ? 'Удаление изменит действующие права FTP.' : dialog === 'delete-user' ? 'Учётная запись и её правила доступа будут удалены. Отменить это действие нельзя.' : dialog === 'user' && !editUser && !ruleUsers.length ? 'Сначала создайте FTP-публикатора, затем назначьте ему права.' : 'Настройки учётной записи.' }}</DialogDescription>
+            <DialogDescription class="dialog-description">{{ dialog === 'rule' ? 'Выберите область и разрешения для пользователя ' + (users.find(u => String(u.id) === userId)?.username || '') + '.' : dialog === 'delete' ? 'Удаление изменит действующие права FTP.' : dialog === 'delete-user' ? 'Учётная запись и её правила доступа будут удалены. Отменить это действие нельзя.' : 'Настройки учётной записи.' }}</DialogDescription>
             <form class="add-rule-form" novalidate @submit.prevent="save">
               <template v-if="dialog === 'rule'">
-                <label class="field"><span>Пользователь</span><span class="select-wrap"><select v-model="userId" aria-label="Пользователь" required :disabled="!!editRule"><option value="" disabled>Выберите пользователя</option><option v-for="user in (editRule ? allFtpUsers : ruleUsers)" :key="user.id" :value="String(user.id)">{{ user.display_name || user.username }} ({{ user.username }})</option></select><IconChevronDown :size="16" /></span></label>
                 <div v-if="!advanced" class="add-form-row">
-                  <label class="field"><span>Год</span><span class="select-wrap"><select :value="year" aria-label="Год" @change="changeYear(($event.target as HTMLSelectElement).value)"><option value="*">Любой год</option><option v-for="y in years" :key="y" :value="y">{{ y }}</option></select><IconChevronDown :size="16" /></span></label>
-                  <label class="field"><span>Серия</span><span class="select-wrap"><select :value="series" aria-label="Серия" @change="changeSeries(($event.target as HTMLSelectElement).value)"><option value="*">Все серии</option><option v-for="s in seriesOptions" :key="s" :value="s">{{ s }}</option></select><IconChevronDown :size="16" /></span></label>
-                  <label class="field"><span>Соревнование</span><span class="select-wrap"><select v-model="code" aria-label="Соревнование" :disabled="series === '*'"><option value="*">Вся серия</option><option v-for="c in codeOptions" :key="c" :value="c">{{ c }}</option></select><IconChevronDown :size="16" /></span></label>
+                  <label class="field"><span>Год</span><span class="select-wrap"><select :value="year" aria-label="Год" @change="changeYear(($event.target as HTMLSelectElement).value)"><option value="" disabled>Выберите год</option><option value="*">Любой год</option><option v-for="y in years" :key="y" :value="y">{{ y }}</option></select><IconChevronDown :size="16" /></span></label>
+                  <label class="field"><span>Серия</span><span class="select-wrap"><select :value="series" aria-label="Серия" :disabled="!year" @change="changeSeries(($event.target as HTMLSelectElement).value)"><option value="" disabled>Выберите серию</option><option value="*">Все серии</option><option v-for="s in seriesOptions" :key="s" :value="s">{{ s }}</option></select><IconChevronDown :size="16" /></span></label>
+                  <label class="field"><span>Соревнование</span><span class="select-wrap"><select v-model="code" aria-label="Соревнование" :disabled="!series"><option value="" disabled>Выберите соревнование</option><option value="*">{{ series === '*' ? 'Все соревнования' : 'Вся серия' }}</option><option v-for="c in series === '*' ? [] : codeOptions" :key="c" :value="c">{{ c }}</option></select><IconChevronDown :size="16" /></span></label>
                 </div>
                 <template v-else>
                   <label class="field"><span>Префикс пути</span><input v-model="prefix" required placeholder="/2026/GNP" /></label>
                   <label class="field"><span>Выражение для полного пути</span><input v-model="pattern" required placeholder="^/2026/GNP/[^/]+/.*$" /></label>
                 </template>
-                <button v-if="!editRule || !advanced" type="button" class="quiet-link" @click="advanced = !advanced; if (advanced) { prefix = scopeFromSelection().scope_prefix; pattern = scopeFromSelection().pattern }">{{ advanced ? 'Выбрать область' : 'Указать выражение вручную' }}</button>
                 <label class="field"><span>Действие правила</span><span class="select-wrap"><select v-model="effect" aria-label="Действие правила"><option value="allow">Разрешить отмеченные операции</option><option value="deny">Запретить отмеченные операции</option></select><IconChevronDown :size="16" /></span></label>
                 <div class="form-permissions"><label v-for="act in actions" :key="act.key"><input v-model="permissions[act.key]" type="checkbox" /> {{ act.full }}</label></div>
                 <button v-if="editRule" type="button" class="quiet-link" @click="beginDelete(editRule)">Удалить правило</button>
@@ -295,7 +291,6 @@ async function save() {
                 <label class="field"><span>Имя пользователя</span><input v-model="displayName" required maxlength="80" placeholder="Например, Секретарь серии" /></label>
                 <label class="field"><span>Логин</span><input v-model="username" aria-label="Логин" :aria-describedby="editUser ? undefined : 'username-hint'" required :disabled="!!editUser" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="publisher-series" /><small v-if="!editUser" id="username-hint" class="field-hint">3–64 символа: латиница, цифры, дефис или подчёркивание.</small></label>
                 <div v-if="!editUser" class="field"><label for="new-account-password">Пароль (от 16 символов)</label><div class="password-field"><input id="new-account-password" v-model="password" :type="passwordVisible ? 'text' : 'password'" required autocomplete="new-password" minlength="16" maxlength="256" /><button type="button" class="icon-button" :aria-label="passwordVisible ? 'Скрыть пароль' : 'Показать пароль'" @click="passwordVisible = !passwordVisible"><IconEyeOff v-if="passwordVisible" :size="17" /><IconEye v-else :size="17" /></button><button type="button" class="icon-button" aria-label="Скопировать пароль" :disabled="!password" @click="copyPassword"><IconCopy :size="17" /></button></div><div class="password-actions"><button type="button" class="quiet-link" @click="generatePassword">Сгенерировать пароль</button><small v-if="copiedPassword" role="status">Скопирован</small></div><small class="field-hint">Сохраните пароль перед созданием учётной записи.</small></div>
-                <label class="field"><span>Роль</span><span class="select-wrap"><select v-model="role" aria-label="Роль"><option v-for="r in roles" :key="r.value" :value="r.value">{{ r.title }}</option></select><IconChevronDown :size="16" /></span><small class="field-hint">{{ role === 'ftp' ? 'Только FTP. Права назначаются в матрице.' : 'Веб-панель. Доступ FTP для этой роли не предоставляется.' }}</small></label>
                 <label v-if="editUser" class="form-checkbox"><input v-model="active" type="checkbox" /> Учётная запись активна</label>
                 <button v-if="editUser" type="button" class="quiet-link" @click="beginReset(editUser)">Сменить пароль</button>
                 <button v-if="editUser && editUser.id !== currentUserId" type="button" class="quiet-link danger-link" @click="beginDeleteUser(editUser)">Удалить пользователя</button>
@@ -317,8 +312,8 @@ async function save() {
           <thead><tr><th scope="col">Пользователь</th><th scope="col">Область</th><th v-for="act in actions" :key="act.key" scope="col" :title="act.full">{{ act.short }}</th></tr></thead>
           <tbody>
             <tr v-for="row in matchingRows" :key="row.id" :class="{ 'matrix-selected': selectedId === row.id }">
-              <th scope="row"><button type="button" class="matrix-person" :disabled="row.user.is_root || busy || loading || !!error" :title="row.user.is_root ? 'Основная учётная запись FTP' : 'Редактировать учётную запись'" @click="beginUser(row.user)"><strong>{{ row.name }}</strong><small>{{ row.user.username }}{{ row.user.is_root ? ' · основной FTP' : ' · ' + roleTitle(row.user) + (row.user.active === false ? ' · отключён' : '') }}</small></button></th>
-              <td><button type="button" class="scope-button" :disabled="row.user.is_root || row.user.role !== 'ftp' || (!row.rule && !canUseFtp(row.user)) || busy || loading || !!error" @click="beginRule(row.user, row.rule || undefined)">{{ row.scope }}{{ row.rule?.effect === 'deny' ? ' · запрет' : '' }}{{ row.rule && !canUseFtp(row.user) ? ' · не действует' : '' }}</button></td>
+              <th scope="row"><button type="button" class="matrix-person" :disabled="row.user.is_root || busy || loading || !!error" :title="row.user.is_root ? 'Основная учётная запись FTP' : 'Редактировать учётную запись'" @click="beginUser(row.user)"><strong>{{ row.name }}</strong><small>{{ row.user.username }}{{ row.user.is_root ? ' · основной FTP' : (row.user.role === 'ftp' ? '' : ' · ' + roleTitle(row.user)) + (row.user.active === false ? ' · отключён' : '') }}</small></button><button v-if="!row.user.is_root && row.firstScope" type="button" class="matrix-password" :disabled="busy || loading || !!error" :aria-label="'Сменить пароль: ' + row.name" @click="beginReset(row.user)">Сменить пароль</button></th>
+              <td><button type="button" class="scope-button" :disabled="row.user.is_root || row.user.role !== 'ftp' || (!row.rule && !canUseFtp(row.user)) || busy || loading || !!error" @click="beginRule(row.user, row.rule || undefined)">{{ row.scope }}{{ row.rule?.effect === 'deny' ? ' · запрет' : '' }}{{ row.rule && !canUseFtp(row.user) ? ' · не действует' : '' }}</button><button v-if="row.rule && row.firstScope && canUseFtp(row.user)" type="button" class="scope-add" :disabled="busy || loading || !!error" :aria-label="'Добавить область: ' + row.name" @click="beginRule(row.user)"><IconPlus :size="13" /> Область</button></td>
               <td v-for="act in actions" :key="act.key" class="permission-cell"><button
                 type="button" class="permission-toggle" :class="'permission-' + permissionState(row.user, row.rule, act.key)"
                 :aria-label="`${row.name}: ${act.full} — ${permissionLabel(row.user, row.rule, act.key)}`"
@@ -329,7 +324,7 @@ async function save() {
           </tbody>
         </table>
       </div>
-      <div class="matrix-bottom"><span role="status">{{ notice || (!loading && !ruleUsers.length ? 'Создайте FTP-публикатора через «Добавить доступ», чтобы назначить права.' : 'Отдельные правила могут пересекаться. Явный запрет имеет приоритет.') }}</span><span>5 операций · 1 строка на область</span></div>
+      <div class="matrix-bottom"><span role="status">{{ notice || (!loading && !ruleUsers.length ? 'Создайте пользователя, затем нажмите на нужную ячейку в его строке.' : 'Отдельные правила могут пересекаться. Явный запрет имеет приоритет.') }}</span><span>5 операций · 1 строка на область</span></div>
     </section>
   </div>
 </template>

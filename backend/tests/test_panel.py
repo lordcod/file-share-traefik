@@ -42,6 +42,17 @@ def create_user(client, headers, username="publisher", role="ftp"):
     return response.json()
 
 
+def seed_legacy_user(db, username, role):
+    """Pre-existing non-FTP users remain readable and administrable."""
+    password = "test-only-existing-account-password"
+    with closing_db(db) as conn:
+        user_id = conn.execute(
+            "INSERT INTO users(username,display_name,password_hash,role,active,created_at) VALUES(?,?,?,?,1,'now')",
+            (username, username, PASSWORD_HASHER.hash(password), role),
+        ).lastrowid
+    return {"id": user_id, "password": password}
+
+
 def create_rule(client, headers, user_id, pattern, scope, perms=PERMS, effect="allow"):
     response = client.post("/api/rules", headers=headers, json={
         "user_id": user_id, "scope_prefix": scope, "pattern": pattern,
@@ -110,7 +121,7 @@ def test_existing_credentials_rotation_and_root_protection(tmp_path, monkeypatch
         assert root["username"] == username
         assert root["is_root"] is True
         token = client.cookies.get(COOKIE)
-        second_admin = create_user(client, headers, username="second-admin", role="admin")
+        second_admin = seed_legacy_user(db, "second-admin", "admin")
         # Protection holds even if another administrator exists.
         with TestClient(app, base_url=ORIGIN) as other:
             other_headers = login(other, second_admin["password"], "second-admin")
@@ -175,7 +186,7 @@ def test_roles_csrf_and_reset(panel):
     assert client.post("/api/users", json=payload, headers={**headers, "Origin": "https://evil.test"}).status_code == 403
     assert client.patch("/api/users/1", json={"active": False}, headers=headers).status_code == 409
     assert client.patch("/api/users/1", json={"role": "viewer"}, headers=headers).status_code == 409
-    account = create_user(client, headers, username="operator", role="operator")
+    account = seed_legacy_user(db, "operator", "operator")
     assert "password" in account
     assert client.patch(f"/api/users/{account['id']}", json={"display_name": "New name"}, headers=headers).json()["display_name"] == "New name"
     assert all("password" not in row and "password_hash" not in row for row in client.get("/api/users").json())
@@ -211,6 +222,7 @@ def test_rule_api_and_ftp_shared_policy(panel):
         assert not check_access(conn, "publisher", "create", "/2026/GNP/../ART/01/index.html")
         assert not check_access(conn, "publisher", "rename", "/2026/GNP/01/a", "/2026/ART/01/a")
         assert check_access(conn, "publisher", "rename", "/2026/GNP/01/a", "/2026/GNP/02/a")
+        assert check_access(conn, "publisher", "rename", "/2026/GNP/01/a", "/2026/GNP/01/b")
         audit(conn, "publisher", "create", "/2026/GNP/01/index.html", allowed=True)
     response = client.post("/api/access/check", headers=headers, json={
         "username": "publisher", "operation": "create", "path": "/2026/GNP/01/index.html",

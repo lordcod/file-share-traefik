@@ -209,6 +209,8 @@ def check_access(conn, username, operation, path, target_path=None):
     if user is None:
         return False
     rules = conn.execute("SELECT * FROM rules WHERE user_id=?", (user["id"],)).fetchall()
+    # Rename may cross competitions, but both paths independently need
+    # permission. A deny on either side overrides any wildcard allow.
     return _one_path(rules, operation, path) and (
         operation != "rename" or _one_path(rules, operation, target_path)
     )

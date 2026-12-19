@@ -33,8 +33,8 @@ import {
   CATALOG_URL,
   isCompetition,
   sampleCompetitions,
-  sessionDateText,
   sourceTimeText,
+  publishTimeText,
   type Competition,
 } from './catalog'
 
@@ -80,7 +80,14 @@ const displayed = computed(() => {
     (yearFilter.value === 'all' || String(c.year) === yearFilter.value)
     && (seriesFilter.value === 'all' || c.series === seriesFilter.value)
     && (!query || `${c.title} ${c.id} ${c.series}`.toLocaleLowerCase('ru').includes(query)),
-  )
+  ).sort((a, b) => {
+    // Audit sequence is authoritative when multiple FTP changes share a second.
+    // Unknown historic changes are last, never ordered by meet/session dates.
+    const aId = a.last_change_id ?? -1
+    const bId = b.last_change_id ?? -1
+    if (aId !== bId) return bId - aId
+    return a.title.localeCompare(b.title, 'ru') || a.id.localeCompare(b.id)
+  })
 })
 
 const selected = computed(() => competitions.value.find((c) => c.id === selectedId.value) ?? null)
@@ -347,7 +354,7 @@ function goToAccessForSelected(): void {
             </div>
 
             <div class="list-caption">
-              <span>{{ loading ? 'Загрузка каталога…' : `${displayed.length} из ${competitions.length} публикаций` }}</span>
+              <span>{{ loading ? 'Загрузка каталога…' : `${displayed.length} из ${competitions.length} публикаций · последние изменения сверху` }}</span>
               <button type="button" class="refresh-button" :disabled="loading" @click="loadCatalog"><RefreshCcw :size="15" /> Обновить</button>
             </div>
             <div class="table-head" aria-hidden="true"><span>СОРЕВНОВАНИЕ</span><span>ПУТЬ</span><span></span></div>
@@ -366,7 +373,7 @@ function goToAccessForSelected(): void {
               >
                 <span class="row-name">
                   <span class="series-marker">{{ publication.series }}</span>
-                  <span class="publication-text"><strong>{{ publication.title }}</strong><small>{{ publication.sessionDates.length ? publication.sessionDates.map(sessionDateText).join(' · ') : 'Даты сессий не найдены' }}</small></span>
+                  <span class="publication-text"><strong>{{ publication.title }}</strong><small>{{ publishTimeText(publication.last_changed_at) ? `Обновлено на FTP: ${publishTimeText(publication.last_changed_at)}` : 'Нет данных о последнем изменении на FTP' }}</small></span>
                 </span>
                 <span class="row-path">{{ publication.year }}/{{ publication.series }}/{{ publication.code }}</span>
                 <ChevronRight class="row-chevron" :size="16" />
@@ -399,7 +406,16 @@ function goToAccessForSelected(): void {
                   <div class="detail-item">
                     <span class="detail-label">ОБНОВЛЕНО В SPLASH HTML</span>
                     <div class="detail-value"><Clock3 :size="15" /> {{ sourceTimeText(selected.sourceUpdatedAtLocal) }}</div>
-                    <p class="detail-footnote">Это время из протокола, не время загрузки на сервер.</p>
+                  </div>
+                  <div class="detail-item">
+                    <span class="detail-label">ПОСЛЕДНЯЯ ЗАГРУЗКА ПО FTP</span>
+                    <div class="detail-value">{{ selected.last_publisher ? `Пользователь: ${selected.last_publisher}` : 'Нет данных о загрузившем пользователе' }}</div>
+                    <p v-if="publishTimeText(selected.last_published_at)" class="detail-footnote">{{ publishTimeText(selected.last_published_at) }}</p>
+                  </div>
+                  <div class="detail-item">
+                    <span class="detail-label">ПОСЛЕДНЕЕ ИЗМЕНЕНИЕ НА FTP</span>
+                    <div class="detail-value"><Clock3 :size="15" /> {{ publishTimeText(selected.last_changed_at) || 'Нет данных в журнале FTP' }}</div>
+                    <p v-if="selected.last_changed_by" class="detail-footnote">Пользователь: {{ selected.last_changed_by }}</p>
                   </div>
                   <div class="detail-item last-item">
                     <span class="detail-label">ФАЙЛЫ В ПАПКЕ</span>

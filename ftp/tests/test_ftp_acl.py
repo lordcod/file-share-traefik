@@ -17,7 +17,7 @@ from ftp.server import (
     AutoMkdirFTPHandler, PanelAuthorizer, STAGE_PREFIX,
     configured_handler, make_tls_handler,
 )
-from shared.acl import PASSWORD_HASHER, connect
+from shared.acl import PASSWORD_HASHER, check_access, connect
 
 
 class FTPACLIntegration(unittest.TestCase):
@@ -246,6 +246,124 @@ class FTPACLIntegration(unittest.TestCase):
                        "/2027/other/meet/a.html", 0), [tuple(r) for r in records])
         self.assertIn(("rename", "/2026/series/meet/a.html",
                        "/2026/series/meet/b.html", 1), [tuple(r) for r in records])
+
+    def test_rename_separate_grants_allow_cross_meet(self):
+        source = "/2026/series/meet/existing.html"
+        target = "/2027/other/meet/moved.html"
+        self.rule({"rename"})
+        self.rule({"rename"}, pattern="^/2027/other/meet/.*$",
+                  scope="/2027/other/meet")
+        self.assertTrue(check_access(self.db, "managed", "rename", source, source))
+        self.assertTrue(check_access(self.db, "managed", "rename", target, target))
+        self.assertTrue(check_access(self.db, "managed", "rename", source, target))
+        ftp = self.login()
+        ftp.rename(source, target)
+        self.assertEqual((self.other / "moved.html").read_bytes(), b"old")
+        self.assertFalse((self.allowed / "existing.html").exists())
+
+    def test_rename_wildcard_and_canonical_paths(self):
+        for pattern in ("^/[0-9]{4}/[^/]+/[^/]+/.*$", "^/.*$"):
+            with self.subTest(pattern=pattern):
+                self.db.execute("DELETE FROM rules")
+                self.rule({"rename", "replace"}, pattern=pattern, scope="/")
+                source = "/2026/series/meet/existing.html"
+                for target in ("/2026/series/meet2/moved.html",
+                               "/2026/another/meet/moved.html",
+                               "/2027/series/meet/moved.html"):
+                    self.assertTrue(check_access(
+                        self.db, "managed", "rename", source, target), target)
+                self.assertTrue(check_access(
+                    self.db, "managed", "rename", source,
+                    "/2026/series/meet/sub/moved.html"))
+        for relative in ("2026/series/meet2", "2026/another/meet",
+                         "2027/series/meet"):
+            (self.root / relative).mkdir(parents=True)
+        (self.allowed / "sub").mkdir()
+        ftp = self.login()
+        ftp.cwd("/2026/series/meet")
+        for target in ("../meet2/moved.html", "../../another/meet/moved.html",
+                       "../../../2027/series/meet/moved.html",
+                       "sub/../../meet2/moved.html"):
+            with self.subTest(target=target):
+                ftp.rename("existing.html", target)
+                ftp.rename(target, "existing.html")
+        ftp.rename("existing.html", "sub/moved.html")
+        ftp.rename("sub/moved.html", "sub/../renamed.html")
+        self.assertEqual((self.allowed / "renamed.html").read_bytes(), b"old")
+        self.assertFalse((self.allowed / "existing.html").exists())
+        self.assertFalse(list(self.root.rglob("moved.html")))
+
+    def test_rename_cross_scope_denies_either_endpoint(self):
+        source = "/2026/series/meet/existing.html"
+        target = "/2027/other/meet/moved.html"
+        self.rule({"rename"})
+        ftp = self.login()
+        ftp.cwd("/2026/series/meet")
+        self.assertFalse(check_access(self.db, "managed", "rename", source, target))
+        with self.assertRaises(ftplib.error_perm):
+            ftp.rename("existing.html", "../../../2027/other/meet/moved.html")
+        self.rule({"rename"}, pattern="^/[0-9]{4}/[^/]+/[^/]+/.*$", scope="/")
+        for pattern, scope in (
+                ("^/2027/other/meet/.*$", "/2027/other/meet"),
+                ("^/2026/series/meet/.*$", "/2026/series/meet")):
+            with self.subTest(scope=scope):
+                self.rule({"rename"}, pattern=pattern, scope=scope, effect="deny")
+                self.assertFalse(check_access(self.db, "managed", "rename", source, target))
+                with self.assertRaises(ftplib.error_perm):
+                    ftp.rename(source, target)
+                self.assertEqual((self.allowed / "existing.html").read_bytes(), b"old")
+                self.assertFalse((self.other / "moved.html").exists())
+                self.db.execute("DELETE FROM rules WHERE effect='deny'")
+        ftp.rename(source, target)
+        self.assertEqual((self.other / "moved.html").read_bytes(), b"old")
+
+    def test_rename_rechecks_rules_and_consumes_rejected_rnto(self):
+        self.rule({"rename"}, pattern="^/.*$", scope="/")
+        ftp = self.login()
+        ftp.cwd("/2026/series/meet")
+        self.assertTrue(ftp.sendcmd("RNFR existing.html").startswith("350"))
+        self.rule({"rename"}, effect="deny")
+        with self.assertRaises(ftplib.error_perm):
+            ftp.sendcmd("RNTO renamed.html")
+        self.db.execute("DELETE FROM rules WHERE effect='deny'")
+        with self.assertRaises(ftplib.error_perm):
+            ftp.sendcmd("RNTO renamed.html")
+        self.assertEqual((self.allowed / "existing.html").read_bytes(), b"old")
+        self.assertFalse((self.allowed / "renamed.html").exists())
+        ftp.rename("existing.html", "renamed.html")
+        self.assertEqual((self.allowed / "renamed.html").read_bytes(), b"old")
+
+    def test_rename_rejects_directory_and_symlink_paths(self):
+        self.rule({"rename", "replace"}, pattern="^/.*$", scope="/")
+        ftp = self.login()
+        ftp.cwd("/2026/series/meet")
+        (self.allowed / "sub").mkdir()
+        for source in (".", "..", "/", "sub"):
+            with self.subTest(source=source), self.assertRaises(ftplib.error_perm):
+                ftp.sendcmd("RNFR " + source)
+        try:
+            (self.allowed / "link").symlink_to(self.other, target_is_directory=True)
+            (self.allowed / "alias.html").symlink_to(self.other / "public.html")
+        except OSError:
+            self.skipTest("symlinks unavailable on this Windows host")
+        with self.assertRaises(ftplib.error_perm):
+            ftp.rename("alias.html", "renamed.html")
+        with self.assertRaises(ftplib.error_perm):
+            ftp.rename("existing.html", "link/moved.html")
+        self.assertTrue(ftp.sendcmd("RNFR existing.html").startswith("350"))
+        (self.allowed / "existing.html").unlink()
+        (self.allowed / "existing.html").symlink_to(self.other / "public.html")
+        with self.assertRaises(ftplib.error_perm):
+            ftp.sendcmd("RNTO renamed.html")
+        self.assertEqual((self.other / "public.html").read_bytes(), b"public")
+        self.assertFalse((self.allowed / "renamed.html").exists())
+
+    def test_legacy_rename_can_cross_competition_boundary(self):
+        ftp = self.login("legacy", "legacy-test-password")
+        ftp.rename("/2026/series/meet/existing.html",
+                   "/2027/other/meet/moved.html")
+        self.assertEqual((self.other / "moved.html").read_bytes(), b"old")
+        self.assertFalse((self.allowed / "existing.html").exists())
 
     def test_revocation_during_upload_preserves_original(self):
         self.rule({"replace"})

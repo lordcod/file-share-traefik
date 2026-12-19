@@ -11,7 +11,7 @@ import uvicorn
 
 from backend.app import create_app
 from backend.db import closing_db
-from shared.acl import audit, check_access
+from shared.acl import PASSWORD_HASHER, audit, check_access
 
 PASSWORD = "test-only-legacy-password"
 PUBLISHER_PASSWORD = "test-only-new-publisher-password"
@@ -78,6 +78,15 @@ def create_account(client, username="Publisher-One", role="ftp"):
     assert data["username"] == username
     assert "password" not in data and "password_hash" not in data
     return data
+
+
+def seed_legacy_account(db, username, role):
+    with closing_db(db) as conn:
+        user_id = conn.execute(
+            "INSERT INTO users(username,display_name,password_hash,role,active,created_at) VALUES(?,?,?,?,1,'now')",
+            (username, username, PASSWORD_HASHER.hash(PUBLISHER_PASSWORD), role),
+        ).lastrowid
+    return {"id": user_id}
 
 
 def rule_body(user_id, prefix, pattern, effect="allow"):
@@ -169,9 +178,18 @@ def test_invalid_fields_and_role_contract(live_panel):
     assert response.status_code == 422
     assert response.json()["errors"] == [{"field": "body", "code": "unknown_field"}]
     assert "password_DO_NOT_ECHO" not in response.text and "secret-value" not in response.text
-    viewer = create_account(client, "test-viewer", "viewer")
+    for role in ("viewer", "operator", "admin"):
+        response = client.post("/api/users", json={**base, "role": role})
+        assert response.status_code == 409
+        assert response.json()["errors"] == [{"field": "role", "code": "invalid_value"}]
+    viewer = seed_legacy_account(db, "test-viewer", "viewer")
     assert client.post("/api/rules", json=rule_body(viewer["id"], "/", "^/.*$")).status_code == 409
     publisher = create_account(client)
+    for role in ("viewer", "operator", "admin"):
+        response = client.patch(f"/api/users/{publisher['id']}", json={"role": role})
+        assert response.status_code == 409
+        assert response.json()["errors"] == [{"field": "role", "code": "invalid_value"}]
+    assert next(u for u in client.get("/api/users").json() if u["id"] == publisher["id"])["role"] == "ftp"
     for invalid_id in [True, 1.5, 2**64, "not-an-id"]:
         response = client.post("/api/rules", json=rule_body(invalid_id, "/", "^/.*$"))
         assert response.status_code == 422
@@ -213,6 +231,171 @@ def test_smoke_audit_filter_and_pagination(live_panel):
     assert any(event["username"] == "smokeftps_test" for event in raw)
     with closing_db(db) as conn:
         assert conn.execute("SELECT count(*) FROM audit").fetchone()[0] == total
+
+
+def test_technical_audit_filter_before_pagination(live_panel):
+    client, db, _, _ = live_panel
+    with closing_db(db) as conn:
+        visible = []
+        technical = []
+        for operation, source, allowed in [
+            ("create", "ftp", True), ("list", "ftp", False),
+            ("cwd", "ftp", False), ("read", "ftp", False),
+            ("replace", "ftp", True), ("mkdir", "ftp", True),
+            ("rename_from", "ftp", False), ("rename", "ftp", True),
+            ("delete", "ftp", True), ("chmod", "ftp", True),
+            ("login", "ftp", True), ("rule.update", "panel", True),
+            ("list", "catalog", True),
+        ]:
+            visible.append(audit(conn, "publisher", operation, "/2026/GNP/01",
+                                 source=source, allowed=allowed))
+            for noise in ("list", "cwd", "read", "rename_from"):
+                technical.append(audit(conn, "publisher", noise, "/2026/GNP/01",
+                                       source="ftp", allowed=True))
+        # A burst of technical operations must not crowd out meaningful events.
+        for _ in range(110):
+            technical.append(audit(conn, "publisher", "list", "/", source="ftp"))
+        smoke = audit(conn, "smokeftps_test", "list", "/", source="ftp", allowed=False)
+        total = conn.execute("SELECT count(*) FROM audit").fetchone()[0]
+
+    collected = []
+    params = {"limit": 4}
+    for _ in range(4):
+        response = client.get("/api/audit", params=params)
+        assert response.status_code == 200
+        page = response.json()
+        assert len(page) == 4 or len(collected) + len(page) >= len(visible)
+        collected.extend(row["id"] for row in page)
+        if not page:
+            break
+        params["before_id"] = page[-1]["id"]
+    assert collected[:len(visible)] == visible[::-1]
+    assert len(collected) == len(set(collected))
+    assert not set(collected).intersection(technical + [smoke])
+    normal = client.get("/api/audit", params={"limit": 1000}).json()
+    assert {row["operation"] for row in normal if not row["allowed"]} >= {"list", "cwd", "read", "rename_from"}
+
+    diagnostic = client.get("/api/audit", params={"limit": 1000, "include_technical": "true"}).json()
+    diagnostic_ids = {row["id"] for row in diagnostic}
+    assert set(technical + visible) <= diagnostic_ids
+    assert smoke not in diagnostic_ids
+    tests_only = client.get("/api/audit", params={"limit": 1000, "include_tests": "true"}).json()
+    assert smoke in {row["id"] for row in tests_only}
+    assert not {row["id"] for row in tests_only}.intersection(technical)
+    raw = client.get("/api/audit", params={
+        "limit": 1000, "include_tests": "true", "include_technical": "true",
+    }).json()
+    assert len(raw) == total
+    with closing_db(db) as conn:
+        assert conn.execute("SELECT count(*) FROM audit").fetchone()[0] == total
+
+    seed_legacy_account(db, "audit-viewer", "viewer")
+    with httpx.Client(base_url=client.base_url, trust_env=False, timeout=10,
+                      headers={"Origin": str(client.base_url).rstrip("/")}) as viewer:
+        assert viewer.post("/api/auth/login", json={
+            "username": "audit-viewer", "password": PUBLISHER_PASSWORD,
+        }).status_code == 200
+        assert viewer.get("/api/audit").status_code == 200
+        assert viewer.get("/api/audit?include_technical=true").status_code == 403
+        assert viewer.get("/api/audit?include_tests=true").status_code == 403
+
+
+def test_last_publisher_from_completed_ftp_audit(live_panel):
+    client, db, catalog, _ = live_panel
+    data = json.loads(catalog.read_text(encoding="utf-8"))
+    first = data["competitions"][0]
+    data["competitions"].extend([
+        {**first, "id": "2026/GNP & Ко/01.20", "code": "01.20",
+         "url": "/2026/GNP%20%26%20%D0%9A%D0%BE/01.20/index.html"},
+        {**first, "id": "2026/GNP & Ко/02", "code": "02",
+         "url": "/2026/GNP%20%26%20%D0%9A%D0%BE/02/index.html",
+         "last_publisher": "untrusted-catalog-field", "last_published_at": "bad"},
+    ])
+    catalog.write_text(json.dumps(data), encoding="utf-8")
+    prefix = "/2026/GNP & Ко/01.2"
+    with closing_db(db) as conn:
+        audit(conn, "older-publisher", "create", prefix + "/index.html")
+        latest_id = audit(conn, "actual-publisher", "replace", prefix + "/sub/results.html",
+                          detail="legacy transfer complete")
+        stamp = conn.execute("SELECT created_at FROM audit WHERE id=?", (latest_id,)).fetchone()[0]
+        audit(conn, "other-meet", "create", prefix + "0/index.html")
+        audit(conn, "denied-publisher", "replace", prefix + "/index.html", allowed=False)
+        audit(conn, "read-only", "list", prefix)
+        audit(conn, "rename-only", "rename", prefix + "/old", target_path=prefix + "/new")
+        audit(conn, "metadata-only", "replace", prefix + "/index.html", detail="MFMT")
+        audit(conn, "unfinished", "create", prefix + "/index.html", detail="legacy transfer started")
+        audit(conn, "smokeftps_test", "replace", prefix + "/index.html")
+        audit(conn, "test-path", "replace", prefix + "/SWIMTAB_TEST_fake/index.html")
+        audit(conn, "non-ftp", "create", prefix + "/index.html", source="panel")
+        audit(conn, "directory-only", "create", prefix)
+        audit(conn, "unrelated", "create", "/2026/GNP & Ко/020/index.html")
+    response = client.get("/api/publications")
+    assert response.status_code == 200
+    result = {entry["id"]: entry for entry in response.json()["competitions"]}
+    assert result[first["id"]]["last_publisher"] == "actual-publisher"
+    assert result[first["id"]]["last_published_at"] == stamp
+    assert result["2026/GNP & Ко/01.20"]["last_publisher"] == "other-meet"
+    assert result["2026/GNP & Ко/02"]["last_publisher"] is None
+    assert result["2026/GNP & Ко/02"]["last_published_at"] is None
+    assert "password" not in response.text
+
+
+def test_last_server_change_follows_successful_ftp_file_operations(live_panel):
+    client, db, catalog, _ = live_panel
+    data = json.loads(catalog.read_text(encoding="utf-8"))
+    first = data["competitions"][0]
+    second = {**first, "id": "2026/GNP & Ко/02", "code": "02"}
+    third = {**first, "id": "2027/GNP & Ко/03", "year": 2027, "code": "03"}
+    data["competitions"] = [third, second, first]
+    for row in data["competitions"]:
+        # These fields must be generated from server audit, not the catalog.
+        row.update(last_changed_at="2099-01-01", last_changed_by="untrusted",
+                   last_change_id=999999)
+    catalog.write_text(json.dumps(data), encoding="utf-8")
+    first_path = "/2026/GNP & Ко/01.2"
+    second_path = "/2026/GNP & Ко/02"
+    third_path = "/2027/GNP & Ко/03"
+    with closing_db(db) as conn:
+        upload_id = audit(conn, "uploader", "replace", first_path + "/index.html",
+                          detail="legacy transfer complete")
+        upload_time = conn.execute("SELECT created_at FROM audit WHERE id=?", (upload_id,)).fetchone()[0]
+        audit(conn, "unfinished", "replace", first_path + "/index.html",
+              detail="legacy transfer started")
+        audit(conn, "metadata", "replace", first_path + "/index.html", detail="MFMT")
+        audit(conn, "reader", "read", first_path + "/index.html")
+        audit(conn, "denied", "delete", first_path + "/index.html", allowed=False)
+        # The most recent change is a deletion, but the latest upload remains
+        # attributed to the actual uploader.
+        deleted_id = audit(conn, "editor", "delete", first_path + "/old.html")
+        deleted_time = conn.execute("SELECT created_at FROM audit WHERE id=?", (deleted_id,)).fetchone()[0]
+        # Cross-competition rename is a change to both ends of a move.
+        moved_id = audit(conn, "mover", "rename", first_path + "/new.html",
+                         target_path=second_path + "/new.html")
+        # Creating a subfolder is a change to the publication on the server.
+        made_id = audit(conn, "folder-editor", "mkdir", third_path + "/assets")
+        audit(conn, "smokeftps_test", "replace", third_path + "/index.html")
+        audit(conn, "failed", "rename", third_path + "/a", target_path=second_path + "/b",
+              allowed=False)
+        audit(conn, "outside", "create", "/2027/GNP & Ко/030/index.html")
+
+    response = client.get("/api/publications")
+    assert response.status_code == 200
+    result = {row["id"]: row for row in response.json()["competitions"]}
+    first_result, second_result, third_result = (result[row["id"]] for row in (first, second, third))
+    assert first_result["last_publisher"] == "uploader"
+    assert first_result["last_published_at"] == upload_time
+    assert first_result["last_changed_by"] == "mover"
+    assert first_result["last_change_id"] == moved_id
+    assert first_result["last_changed_at"] >= deleted_time
+    assert second_result["last_publisher"] is None
+    assert second_result["last_changed_by"] == "mover"
+    assert second_result["last_change_id"] == moved_id
+    assert third_result["last_publisher"] is None
+    assert third_result["last_changed_by"] == "folder-editor"
+    assert third_result["last_change_id"] == made_id
+    assert third_result["last_changed_at"] is not None
+    # Ordering can use a precise audit sequence even when timestamps tie.
+    assert made_id > moved_id > deleted_id > upload_id
 
 
 def test_scoped_deny_and_literal_wildcard_are_distinct(live_panel):

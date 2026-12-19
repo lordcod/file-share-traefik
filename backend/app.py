@@ -27,6 +27,18 @@ SESSION_SECONDS = 12 * 60 * 60
 LOGIN_WINDOW = 5 * 60
 COOKIE = "swimtab_session"
 MAX_BODY_BYTES = 65536
+AUDIT_SMOKE = """(
+    substr(username,1,10)='smokeftps_'
+    OR substr(path,1,16)='/.swimtab-smoke-'
+    OR instr(path,'/SWIMTAB_TEST_')>0
+    OR substr(coalesce(target_path,''),1,16)='/.swimtab-smoke-'
+    OR instr(coalesce(target_path,''),'/SWIMTAB_TEST_')>0
+    OR (source='panel' AND operation IN (
+        'user.create','user.update','user.delete','user.password_reset',
+        'rule.create','rule.update','rule.delete'
+    ) AND (instr(coalesce(detail,''),'smokeftps_')>0
+           OR instr(coalesce(detail,''),'SWIMTAB_TEST_')>0))
+)"""
 
 
 class LimitedRequestBody:
@@ -107,6 +119,70 @@ def valid_competition(entry):
         return True
     except (AttributeError, KeyError, TypeError, ValueError):
         return False
+
+
+def attach_last_publishers(conn, competitions):
+    """Attach last real server-side publication changes, not Splash HTML dates.
+
+    A file upload changes publication content, as do an FTP delete, rename or
+    new directory. FTP listing/reading and MFMT (which can carry source file
+    timestamps) are deliberately not publication updates. Audit ids break
+    same-second ties in the UI and preserve the actual operation order.
+    """
+    needing_upload = {}
+    needing_change = {}
+    for entry in competitions:
+        entry["last_publisher"] = None
+        entry["last_published_at"] = None
+        entry["last_changed_at"] = None
+        entry["last_changed_by"] = None
+        entry["last_change_id"] = None
+        needing_upload.setdefault(entry["id"], []).append(entry)
+        needing_change.setdefault(entry["id"], []).append(entry)
+    if not needing_upload:
+        return
+    # One descending scan for all competitions. The FTP server logs a
+    # successfully finished transfer separately from its setup; incomplete
+    # uploads and metadata-only MFMT records must not count as recent changes.
+    rows = conn.execute(
+        f"""SELECT id,username,operation,path,target_path,detail,created_at FROM audit
+            WHERE source='ftp' AND allowed=1
+            AND operation IN ('create','replace','delete','rename','mkdir')
+            AND NOT {AUDIT_SMOKE}
+            ORDER BY id DESC"""
+    )
+    for row in rows:
+        upload = (row["operation"] in ("create", "replace")
+                  and row["detail"] in ("", "legacy transfer complete", "legacy unique upload"))
+        if row["operation"] in ("create", "replace") and not upload:
+            continue
+        paths = [row["path"]]
+        if row["operation"] == "rename" and row["target_path"]:
+            paths.append(row["target_path"])
+        seen = set()
+        for path in paths:
+            try:
+                if not path or not path.startswith("/") or normalize_path(path) != path:
+                    continue
+            except ValueError:
+                continue
+            parts = path[1:].split("/")
+            if len(parts) < (4 if upload else 3):
+                continue
+            competition_id = "/".join(parts[:3])
+            if competition_id in seen:
+                continue
+            seen.add(competition_id)
+            for entry in needing_change.pop(competition_id, []):
+                entry["last_changed_at"] = row["created_at"]
+                entry["last_changed_by"] = row["username"] or None
+                entry["last_change_id"] = row["id"]
+            if upload:
+                for entry in needing_upload.pop(competition_id, []):
+                    entry["last_publisher"] = row["username"] or None
+                    entry["last_published_at"] = row["created_at"]
+        if not needing_upload and not needing_change:
+            break
 
 
 def error(status, detail):
@@ -298,6 +374,9 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
     def create_user(payload: UserCreate, request: Request, actor=Depends(admin), conn=Depends(connection)):
         if payload.username.casefold() in {app.state.root_username.casefold(), "anonymous"}:
             error(409, "Username reserved for the primary administrator")
+        if payload.role != "ftp":
+            return response_error(409, "Можно создавать только FTP-пользователей.",
+                                  [{"field": "role", "code": "invalid_value"}])
         password = payload.password or secrets.token_urlsafe(24)
         encoded = password_work(PASSWORD_HASHER.hash, password)
         try:
@@ -328,10 +407,9 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             old = fetch_user(conn, user_id)
             active = changes.get("active", old["active"])
             role = changes.get("role", old["role"])
-            if old["role"] == "ftp" and role != "ftp" and conn.execute(
-                "SELECT 1 FROM rules WHERE user_id=? LIMIT 1", (user_id,)
-            ).fetchone():
-                error(409, "Remove FTP rules before changing role")
+            if "role" in changes and role != "ftp" and role != old["role"]:
+                return response_error(409, "Можно назначать только роль FTP-пользователя.",
+                                      [{"field": "role", "code": "invalid_value"}])
             if old["role"] == "admin" and old["active"] and (not active or role != "admin"):
                 count = conn.execute("SELECT count(*) FROM users WHERE role='admin' AND active=1").fetchone()[0]
                 if count <= 1:
@@ -427,30 +505,20 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
 
     @app.get("/api/audit")
     def list_audit(limit: int = Query(100, ge=1, le=1000), before_id: int | None = Query(None, gt=0, le=MAX_ID),
-                   include_tests: bool = False,
+                   include_tests: bool = False, include_technical: bool = False,
                    user=Depends(get_session), conn=Depends(connection)):
-        if include_tests and user["role"] != "admin":
+        if (include_tests or include_technical) and user["role"] != "admin":
             error(403, "Administrator required")
         rows = conn.execute(
-            """SELECT * FROM audit WHERE (? IS NULL OR id<?)
-               AND (? OR NOT (
-                   substr(username,1,10)='smokeftps_'
-                   OR substr(path,1,16)='/.swimtab-smoke-'
-                   OR instr(path,'/SWIMTAB_TEST_')>0
-                   OR substr(coalesce(target_path,''),1,16)='/.swimtab-smoke-'
-                   OR instr(coalesce(target_path,''),'/SWIMTAB_TEST_')>0
-                   OR (source='panel' AND operation IN (
-                       'user.create','user.update','user.delete','user.password_reset',
-                       'rule.create','rule.update','rule.delete'
-                   ) AND (instr(coalesce(detail,''),'smokeftps_')>0
-                          OR instr(coalesce(detail,''),'SWIMTAB_TEST_')>0))
-               )) ORDER BY id DESC LIMIT ?""",
-            (before_id, before_id, int(include_tests), limit),
+            f"""SELECT * FROM audit WHERE (? IS NULL OR id<?)
+               AND (? OR NOT (source='ftp' AND allowed=1 AND operation IN ('list','cwd','read','rename_from')))
+               AND (? OR NOT {AUDIT_SMOKE}) ORDER BY id DESC LIMIT ?""",
+            (before_id, before_id, int(include_technical), int(include_tests), limit),
         )
         return [{**dict(row), "allowed": bool(row["allowed"])} for row in rows]
 
     @app.get("/api/publications")
-    def publications(user=Depends(get_session)):
+    def publications(user=Depends(get_session), conn=Depends(connection)):
         try:
             with catalog_path.open("rb") as stream:
                 raw = stream.read(16 * 1024 * 1024 + 1)
@@ -465,6 +533,7 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             data["generatedAt"].encode("utf-8")
         except (OSError, ValueError):
             error(503, "Catalog unavailable")
+        attach_last_publishers(conn, data["competitions"])
         return data
 
     @app.get("/api/files")

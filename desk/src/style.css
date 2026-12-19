@@ -368,7 +368,14 @@ a { color: inherit; }
 .matrix-person strong { font-size: 12px; font-weight: 650; color: #20394c; }
 .matrix-person small { font: 400 11px/1.35 var(--mono); color: #8ba2b0; overflow-wrap: anywhere; }
 .matrix-person:hover strong, .scope-button:hover { color: #136da4; }
+.matrix-person:has(+ .matrix-password) { min-height: 0; padding-bottom: 4px; }
+.matrix-password { display: block; margin: 0 12px 8px 23px; padding: 2px 0; border: 0; background: none; color: #547a8f; font-size: 11px; text-align: left; }
+.matrix-password:hover:not(:disabled) { color: #136da4; text-decoration: underline; }
 .scope-button { border: 0; background: transparent; text-align: left; padding: 16px 8px 16px 23px; width: 100%; height: 100%; color: #547a8f; font: 500 11px/1.5 var(--mono); }
+.scope-button:has(+ .scope-add) { height: auto; padding-bottom: 4px; }
+.scope-add { display: flex; align-items: center; gap: 4px; margin: 0 8px 8px 23px; padding: 2px 0; border: 0; background: none; color: #547a8f; font-size: 11px; }
+.scope-add:hover:not(:disabled) { color: #136da4; }
+.permissions-table thead th { overflow-wrap: anywhere; }
 .permission-cell { text-align: center; }
 .permission-toggle { width: 36px; height: 34px; margin: auto; border: 1px solid transparent; border-radius: 6px; display: inline-grid; place-items: center; }
 .permission-on { color: #207d64; background: #e5f4ed; }

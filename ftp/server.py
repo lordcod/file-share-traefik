@@ -308,6 +308,13 @@ class AutoMkdirFTPHandler(FTPHandler):
         if target is not None and not safe_path(
                 self.authorizer.root, target, managed):
             return False
+        if managed and operation == "rename":
+            # Also reject filesystem aliases (including Windows short names)
+            # rather than granting permissions against an alternate spelling.
+            for candidate in (path, target):
+                if candidate is None or os.path.normcase(os.path.realpath(candidate)) != (
+                        os.path.normcase(os.path.abspath(candidate))):
+                    return False
         return self.authorizer.allowed(
             username, operation, self._path(path),
             None if target is None else self._path(target))
@@ -385,7 +392,7 @@ class AutoMkdirFTPHandler(FTPHandler):
         self._rnfr = None
         # Destination is unknown until RNTO, which checks both paths together.
         if path == self.authorizer.root or (self._managed()
-                and os.path.isdir(path)) or not self._permit("rename", path, path):
+                and not os.path.isfile(path)) or not self._permit("rename", path, path):
             self._deny("rename", path, detail="source rename denied")
             return
         result = super().ftp_RNFR(path)
@@ -398,7 +405,8 @@ class AutoMkdirFTPHandler(FTPHandler):
         if source is not None and (
                 source == self.authorizer.root
                 or path == self.authorizer.root
-                or (self._managed() and os.path.isdir(source))
+                or (self._managed() and (not os.path.isfile(source)
+                    or (os.path.lexists(path) and not os.path.isfile(path))))
                 or not self._permit("rename", source, path)
                 or (os.path.lexists(path) and self._managed()
                     and not self._permit("replace", path))):
