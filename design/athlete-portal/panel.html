@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#f6f7f8" />
+  <title>Генерация страницы спортсменов — SwimTab Panel · макет</title>
+  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./redesign.css" />
+</head>
+<body class="panel-page">
+  <div class="demo-ribbon">МАКЕТ ИНТЕРФЕЙСА <span>·</span> ФАЙЛЫ НЕ ОТПРАВЛЯЮТСЯ</div>
+  <header class="panel-topbar"><div class="panel-wrap panel-nav">
+    <a class="panel-brand" href="./panel.html"><img src="../../desk/public/swimtab-horizontal.svg" alt="SwimTab" /><i></i><strong>PANEL</strong></a>
+    <nav class="panel-links" aria-label="Разделы панели"><span class="panel-nav-current">Публикации</span><span>Доступы</span><span>События</span></nav>
+    <span class="panel-account">ДИЗАЙН-МАКЕТ</span>
+  </div></header>
+  <div class="panel-band"><div class="panel-wrap panel-band-inner"><span>ПАНЕЛЬ УПРАВЛЕНИЯ / ПУБЛИКАЦИИ</span><span>Просмотр будущей функции</span></div></div>
+
+  <main class="panel-wrap panel-main redesigned-panel">
+    <div class="panel-heading"><div><div class="panel-crumb">Публикации / Кубок «Восток»</div><h1>Страница спортсменов</h1><p>Генерация страницы со стартами из LENEX для родителей и спортсменов.</p></div><a href="./public.html" class="quiet-link" target="_blank" rel="noopener noreferrer">Открыть дизайн публичной страницы ↗</a></div>
+    <div class="panel-columns">
+      <aside class="surface publication-list" aria-label="Текущее соревнование">
+        <div class="publication-toolbar"><h2>Соревнования</h2><span class="list-mini-count">6</span></div>
+        <div class="publication-list-label">Выберите публикацию</div>
+        <div class="publication-row selected" aria-current="true"><span class="publication-name"><span class="series-pill">VOSTOK</span><span><strong>Кубок «Восток» — зимний этап</strong><small>2026 / VOSTOK / 1224</small></span></span></div>
+        <div class="publication-row publication-muted"><span class="publication-name"><span class="series-pill">ART</span><span><strong>Первенство спортивной школы</strong><small>2026 / ART / 02</small></span></span></div>
+        <div class="publication-row publication-muted"><span class="publication-name"><span class="series-pill">KIS</span><span><strong>Зимний турнир пловцов</strong><small>2026 / KIS / 01</small></span></span></div>
+        <div class="publication-list-footer">Другие публикации показаны для контекста макета.</div>
+      </aside>
+
+      <section class="surface inspector" aria-label="Настройка страницы спортсменов">
+        <div class="inspector-top"><div class="inspector-top-info"><h2>Кубок «Восток» — зимний этап</h2><div class="inspector-path">/2026/VOSTOK/1224/</div></div><div class="presence">Протоколы опубликованы</div></div>
+        <div class="inspector-tabs" role="tablist" aria-label="Разделы публикации"><button type="button" class="inspector-tab" role="tab" aria-selected="false" data-info-tab="details">Сведения</button><button type="button" class="inspector-tab" role="tab" aria-selected="false" data-info-tab="access">Доступ</button><button type="button" class="inspector-tab active" role="tab" aria-selected="true" data-info-tab="athletes">Страница спортсменов</button></div>
+
+        <div id="generator" class="generator-content" role="tabpanel">
+          <div class="generator-title-row"><div><h3>Создать страницу спортсменов</h3><p>Загрузите файл соревнования, проверьте данные и опубликуйте страницу рядом с протоколами.</p></div><span class="page-status">Не опубликована</span></div>
+          <div class="generator-grid">
+            <div class="generator-form">
+              <section class="generator-step">
+                <div class="step-head"><span class="step-index">1</span><div><h4>Файл соревнования</h4><p>Экспортируйте LENEX из Splash Meet Manager.</p></div></div>
+                <label class="upload-area" for="design-file"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 16v4h16v-4"/></svg><strong id="file-caption">Выбрать файл LENEX</strong><span>или перетащить в эту область</span><small>.lef, .lxf, .xml · до 15 МБ в будущей версии</small><input type="file" id="design-file" accept=".lef,.lxf,.xml" /></label>
+                <div id="file-feedback" class="file-feedback" role="status">Демонстрация интерфейса: настоящий файл пока не обрабатывается.</div>
+              </section>
+              <section class="generator-step">
+                <div class="step-head"><span class="step-index">2</span><div><h4>Проверка перед публикацией</h4><p>Так будет выглядеть сводка после разбора файла через LenexPy.</p></div></div>
+                <div class="review-stats"><div><strong>6</strong><span>спортсменов</span></div><div><strong>14</strong><span>стартов</span></div><div><strong>13</strong><span>дистанций</span></div></div>
+                <p class="review-caption">Цифры демонстрационные. Реальная проверка покажет заполненность дорожек, заплывов и времени.</p>
+              </section>
+              <section class="generator-step last">
+                <div class="step-head"><span class="step-index">3</span><div><h4>Публикация</h4><p>Страница появится внутри выбранного соревнования.</p></div></div>
+                <div class="public-path">swimtab.ru/2026/VOSTOK/1224/<strong>athletes/</strong></div>
+                <button id="mock-publish" type="button" class="primary-button">Показать итоговый экран <span>→</span></button>
+                <div class="mock-result" id="mock-result" hidden role="status"><strong>Пример успешной публикации</strong><span>Страница создана: 6 спортсменов, 14 стартов</span><a href="./public.html" target="_blank" rel="noopener noreferrer">Открыть страницу спортсменов ↗</a><small>Это макет. Публикация на сервер не выполнялась.</small></div>
+              </section>
+            </div>
+            <aside class="generator-preview" aria-label="Предпросмотр страницы">
+              <div class="preview-top"><div><h4>Предпросмотр</h4><p>Как страницу увидят родители</p></div><span class="preview-demo">ДЕМО</span></div>
+              <div class="preview-browser"><div class="browser-address">swimtab.ru/.../athletes/</div><div class="preview-brand"><img src="../../desk/public/swimtab-horizontal.svg" alt="SwimTab" /></div><div class="preview-blue"><strong>Когда плывёт мой спортсмен?</strong><span>Поиск стартов и результатов</span></div><div class="preview-search">Соколова Арина</div><div class="preview-athlete"><strong>Соколова Арина</strong><span>2013 · МКСШОР «Восток»</span></div><div class="preview-start"><span>Следующий старт</span><strong>09:00</strong><small>50 м вольный стиль · заплыв 6</small></div></div>
+              <a class="preview-link" href="./public.html" target="_blank" rel="noopener noreferrer">Открыть полноразмерный макет <span>↗</span></a>
+              <div class="preview-explain"><strong>Что получат зрители</strong><p>Поиск по фамилии, персональное расписание, дорожки, результаты и ссылка на спортсмена.</p></div>
+            </aside>
+          </div>
+        </div>
+        <div id="other-info" class="generator-placeholder" hidden role="tabpanel"><h3 id="other-title">Сведения о публикации</h3><p>Этот дизайн-макет посвящён новой вкладке «Страница спортсменов». Остальные разделы уже существуют в SwimTab Panel.</p><button class="secondary-button" id="back-to-generator" type="button">Вернуться к генерации</button></div>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="./panel.js"></script>
+</body>
+</html>
