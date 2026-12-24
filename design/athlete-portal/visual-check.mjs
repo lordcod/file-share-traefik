@@ -69,7 +69,7 @@ try{
     assert.match(await panel.locator('#selected-name').innerText(),/Первенство спортивной школы/);
     await panel.locator('#panel-tab-athletes').click();
     assert.equal(await panel.locator('#mock-review').isVisible(),false);
-    assert.equal(await panel.locator('#future-path').innerText(),'/2026/ART/02/athletes/');
+    assert.equal(await panel.locator('#future-path').innerText(),'/2026/ART/02/athletes.html');
     await panel.locator('#publication-search').fill('нет такого');
     assert.equal(await panel.locator('#publications-empty').isVisible(),true);
     await panel.locator('#refresh-publications').click();

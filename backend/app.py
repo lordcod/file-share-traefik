@@ -8,10 +8,12 @@ import secrets
 import sqlite3
 import stat
 import time
+from urllib.parse import quote
 from threading import BoundedSemaphore
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from pydantic import BaseModel, Field
 
 from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -21,12 +23,14 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from backend.db import allocate_id, database_path, sync_root_account, closing_db, write_transaction
 from backend.models import MAX_ID, AccessCheck, Login, PasswordReset, RuleCreate, RulePatch, UserCreate, UserPatch
 from backend.errors import PolicyValidationError, policy_response, response_error, validation_response
+from backend.athlete_pages import build_html, decode_request, parse_lenex, publication_location, write_page
 from shared.acl import PASSWORD_HASHER, audit, check_access, normalize_path, utc_now, validate_rule, verify_password
 
 SESSION_SECONDS = 12 * 60 * 60
 LOGIN_WINDOW = 5 * 60
 COOKIE = "swimtab_session"
 MAX_BODY_BYTES = 65536
+MAX_ATHLETES_BODY_BYTES = 21 * 1024 * 1024
 AUDIT_SMOKE = """(
     substr(username,1,10)='smokeftps_'
     OR substr(path,1,16)='/.swimtab-smoke-'
@@ -51,6 +55,8 @@ class LimitedRequestBody:
         if scope["type"] != "http" or scope["method"] not in {"POST", "PATCH", "PUT", "DELETE"}:
             await self.app(scope, receive, send)
             return
+        limit = MAX_ATHLETES_BODY_BYTES if scope.get('path') in {
+            '/api/athletes/check', '/api/athletes/publish'} else MAX_BODY_BYTES
         chunks = []
         size = 0
         while True:
@@ -59,7 +65,7 @@ class LimitedRequestBody:
                 return
             chunk = message.get("body", b"")
             size += len(chunk)
-            if size > MAX_BODY_BYTES:
+            if size > limit:
                 await response_error(413, "Request too large")(scope, receive, send)
                 return
             chunks.append(chunk)
@@ -76,6 +82,16 @@ class LimitedRequestBody:
             return await receive()
 
         await self.app(scope, replay, send)
+
+
+class AthletesFile(BaseModel):
+    publication_id: str = Field(max_length=512)
+    filename: str = Field(max_length=220)
+    content_base64: str
+
+
+class AthletesPublish(AthletesFile):
+    source_sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
 def digest(value):
@@ -237,7 +253,9 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
                 content_length = int(request.headers.get("content-length", "0"))
             except ValueError:
                 return response_error(400, "Invalid content length")
-            if content_length > MAX_BODY_BYTES or content_length < 0:
+            limit = MAX_ATHLETES_BODY_BYTES if request.url.path in {
+                '/api/athletes/check', '/api/athletes/publish'} else MAX_BODY_BYTES
+            if content_length > limit or content_length < 0:
                 return response_error(413, "Request too large")
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
@@ -313,6 +331,67 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             return validate_rule(scope, pattern, permissions, effect)
         except ValueError as exc:
             raise PolicyValidationError(str(exc)) from None
+
+    def selected_publication(publication_id):
+        try:
+            path = normalize_path('/' + publication_id)
+            if path != '/' + publication_id or len(publication_id.split('/')) != 3:
+                raise ValueError('Invalid publication')
+            folder = publication_location(public_root, publication_id)
+            if not (folder / 'index.html').is_file() or (folder / 'index.html').is_symlink():
+                error(404, 'Протоколы соревнования не найдены.')
+            with catalog_path.open('rb') as stream:
+                raw = stream.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                error(503, 'Каталог временно недоступен.')
+            catalog = json.loads(raw)
+            item = next((entry for entry in catalog.get('competitions', [])
+                         if valid_competition(entry) and entry['id'] == publication_id), None)
+            if item is None:
+                error(404, 'Соревнование не найдено в каталоге.')
+            return item
+        except ValueError:
+            error(422, 'Неверный путь соревнования.')
+        except OSError:
+            error(503, 'Каталог временно недоступен.')
+
+    @app.get('/api/athletes/status')
+    def athletes_status(publication_id: str = Query(max_length=512), user=Depends(admin)):
+        selected_publication(publication_id)
+        page = publication_location(public_root, publication_id) / 'athletes.html'
+        return {'published': page.is_file() and not page.is_symlink(),
+                'url': '/' + '/'.join(quote(
+                    part, safe='') for part in publication_id.split('/')) + '/athletes.html'}
+
+    @app.post('/api/athletes/check')
+    def athletes_check(payload: AthletesFile, user=Depends(admin)):
+        publication = selected_publication(payload.publication_id)
+        try:
+            content = decode_request(payload.filename, payload.content_base64)
+            _, summary = parse_lenex(content, payload.filename)
+        except ValueError as exc:
+            error(422, str(exc))
+        return {'summary': summary, 'publication_name': publication['title'],
+                'source_sha256': hashlib.sha256(content).hexdigest()}
+
+    @app.post('/api/athletes/publish')
+    def athletes_publish(payload: AthletesPublish, request: Request, user=Depends(admin), conn=Depends(connection)):
+        selected_publication(payload.publication_id)
+        try:
+            content = decode_request(payload.filename, payload.content_base64)
+            if not hmac.compare_digest(hashlib.sha256(content).hexdigest(), payload.source_sha256):
+                error(409, 'Файл LENEX изменился после проверки. Выполните проверку заново.')
+            dataset, summary = parse_lenex(content, payload.filename)
+            page = build_html(dataset, payload.publication_id)
+            path = write_page(public_root, payload.publication_id, page)
+        except ValueError as exc:
+            error(422, str(exc))
+        except OSError:
+            error(503, 'Не удалось сохранить страницу спортсменов.')
+        with write_transaction(conn):
+            panel_audit(conn, request, user['username'], 'athletes.publish', path,
+                        detail=f"{summary['athletes']} athletes, {summary['races']} starts")
+        return {'published': True, 'url': path, 'summary': summary}
 
     @app.get("/api/health")
     def health(conn=Depends(connection)):

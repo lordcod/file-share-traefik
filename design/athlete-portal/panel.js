@@ -43,7 +43,7 @@ function selectRow(row) {
   });
   $('#selected-name').textContent = row.dataset.title;
   $('#selected-path').textContent = selectedId.split('/').join(' / ');
-  $('#future-path').textContent = `/${selectedId}/athletes/`;
+  $('#future-path').textContent = `/${selectedId}/athletes.html`;
   $('#original-file-path').textContent = `/${selectedId}/index.html`;
   $('#original-public-link').href = `https://swimtab.ru/${selectedId}/index.html`;
   clearFile();

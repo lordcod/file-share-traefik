@@ -25,6 +25,13 @@ try {
   await page.screenshot({ path: join(folder, 'publications.png') })
   console.log('Publications:', await page.locator('.publication-row').count(), 'rows')
 
+  await page.getByRole('tab', { name: 'Мой старт' }).click()
+  await page.getByRole('heading', { name: 'Файл соревнования' }).waitFor()
+  assert.equal(await page.getByRole('heading', { name: 'Проверка' }).count(), 1)
+  assert.equal(await page.getByRole('heading', { name: 'Публикация' }).count(), 1)
+  assert.equal(await page.getByRole('button', { name: 'Опубликовать страницу' }).isDisabled(), true)
+  await page.getByRole('tab', { name: 'Сведения' }).click()
+
   await page.getByRole('button', { name: /Доступы/ }).click()
   await page.getByRole('heading', { name: 'Матрица операций' }).waitFor()
   assert.equal(await page.locator('.permissions-table tbody tr').count(), 6)

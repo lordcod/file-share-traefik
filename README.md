@@ -2,6 +2,8 @@
 
 ## SwimTab Panel
 
+Новая вкладка **«Мой старт»** умеет создавать `athletes.html` непосредственно рядом с оригинальным `index.html` выбранного соревнования. LENEX разбирает `LenexPy`, страницу формирует независимый production-модуль с Jinja2 (`backend/athlete_pages/`). Прототипы из `design/` в генерации не участвуют. Обзор работы, структура модулей, тесты и требования к файловым правам — [docs/athletes-page.md](docs/athletes-page.md).
+
 **[panel.swimtab.ru](https://panel.swimtab.ru)** — закрытая панель управления
 публикациями и FTP-доступами. В одном `docker-compose.yml` работают
 `http`, `ftp`, `catalog`, `panel-api` и `panel-web`; публичные результаты

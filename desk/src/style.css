@@ -126,7 +126,8 @@ a { color: inherit; }
 .inspector-number span { color: #b6c4cc; padding: 0 4px; }
 .inspector-top h2 { font-size: 21px; line-height: 1.31; letter-spacing: -.027em; font-weight: 650; color: #1a3043; margin: 0 0 21px; text-wrap: pretty; }
 .catalog-indicator { display: inline-flex; gap: 8px; align-items: center; color: #337967; font-size: 11px; font-weight: 600; }
-.inspector-tab-list { display: grid; grid-template-columns: 1fr 1fr; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); background: #fafbfb; padding: 0 20px; }
+.inspector-tab-list { display: flex; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); background: #fafbfb; padding: 0 12px; }
+.inspector-tab-list button { flex: 1 1 0; min-width: 0; padding: 0 4px; }
 .inspector-tab-list button { background: transparent; border: 0; border-bottom: 2px solid transparent; height: 47px; font-size: 12px; color: #96a3ae; font-weight: 600; }
 .inspector-tab-list button[data-state='active'] { color: var(--accent); border-bottom-color: var(--accent); }
 .inspector-content { padding: 0 26px; }

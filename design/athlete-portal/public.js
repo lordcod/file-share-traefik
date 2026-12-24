@@ -31,9 +31,10 @@ function choose(id){
   closeSuggestions();updateClearButton();setTab('athlete');renderAthlete();
 }
 const timeLabels={heat:'Время заплыва',event:'Начало дистанции',session:'Начало сессии',unknown:'Не указано'};
+const statusLabels={DNS:'НЕ ЯВИЛСЯ',DNF:'НЕ ФИНИШИРОВАЛ',DSQ:'ДИСКВАЛИФИКАЦИЯ',WDR:'СНЯТ',SICK:'БОЛЕН',EXH:'ВНЕ КОНКУРСА'};
 function renderRace(r){
   const result=r.result;
-  const status=result?'<span class="state">РЕЗУЛЬТАТ</span>':'<span class="state upcoming">В ПРОГРАММЕ</span>';
+  const status=r.status?`<span class="state upcoming">${esc(statusLabels[r.status]||r.status)}</span>`:result?'<span class="state">РЕЗУЛЬТАТ</span>':'<span class="state upcoming">В ПРОГРАММЕ</span>';
   const pills=[r.heat?`Заплыв ${r.heat}`:'Заплыв уточняется',r.lane?`Дорожка ${r.lane}`:'Дорожка уточняется'];
   return `<div class="race"><div class="race-clock"><strong>${esc(r.time||'—:—')}</strong><small>${esc(timeLabels[r.timeType]||'Время не указано')}</small></div><div class="race-name"><small>ДИСТАНЦИЯ № ${r.num}</small><h3>${esc(r.name)}</h3><div class="race-pills">${pills.map(p=>`<span>${esc(p)}</span>`).join('')}</div></div><div class="race-result">${status}${result?`<strong>${esc(result)}</strong><small>${r.place?`${r.place} место`:''}</small>`:''}</div></div>`;
 }
@@ -42,8 +43,8 @@ function renderAthlete(){
   const result=$('#athlete-content');
   if(!a){result.innerHTML='<div class="surface empty-view"><span class="big-symbol">⌕</span><h2>Выберите спортсмена</h2><p>Введите фамилию или имя в поиске.</p></div>';return;}
   const dates=[...new Set(a.races.map(r=>r.day))];
-  const completed=a.races.filter(r=>r.result).length;
-  const next=a.races.find(r=>!r.result);
+  const completed=a.races.filter(r=>r.result||r.status).length;
+  const next=a.races.find(r=>!r.result&&!r.status);
   const nextMarkup=next?`<section class="next-start" aria-label="Следующий старт по опубликованной программе">
     <div class="next-start-head"><span class="next-label">Следующий старт в программе</span><span class="next-day">${esc(next.day)}</span></div>
     <div class="next-start-body"><div class="next-time"><strong>${esc(next.time||'—:—')}</strong><span>${esc(timeLabels[next.timeType]||'Время не указано')}</span></div><div class="next-details"><h3>${esc(next.name)}</h3><div class="next-meta"><span>Дистанция № ${next.num}</span><span>${next.heat?`Заплыв ${next.heat}`:'Заплыв уточняется'}</span><span>${next.lane?`Дорожка ${next.lane}`:'Дорожка уточняется'}</span></div></div></div>

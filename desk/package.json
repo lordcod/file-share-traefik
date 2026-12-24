@@ -10,7 +10,8 @@
     "smoke": "node tests/visual-smoke.mjs",
     "smoke:live": "node tests/live-smoke.mjs",
     "smoke:production": "node tests/production-smoke.mjs",
-    "smoke:real": "node tests/real-api-smoke.mjs"
+    "smoke:real": "node tests/real-api-smoke.mjs",
+    "smoke:athletes": "node tests/athlete-page-smoke.mjs"
   },
   "dependencies": {
     "@tabler/icons-vue": "^3.59.0",

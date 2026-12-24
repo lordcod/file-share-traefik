@@ -28,6 +28,7 @@ import {
 import AccessMatrix from './components/AccessMatrix.vue'
 import LiveAccessMatrix from './components/LiveAccessMatrix.vue'
 import EventsDemo from './components/EventsDemo.vue'
+import AthleteGenerator from './components/AthleteGenerator.vue'
 import { api, ApiError, demoMode, errorText, onUnauthorized, readList, setCsrf, type FileEntry, type Session, type User } from './api'
 import {
   CATALOG_URL,
@@ -393,6 +394,7 @@ function goToAccessForSelected(): void {
                 <TabsList class="inspector-tab-list" aria-label="Сведения о публикации">
                   <TabsTrigger value="details">Сведения</TabsTrigger>
                   <TabsTrigger value="permissions">Доступ</TabsTrigger>
+                  <TabsTrigger v-if="canManage" value="athletes">Мой старт</TabsTrigger>
                 </TabsList>
                 <TabsContent value="details" class="inspector-content">
                   <div class="detail-item">
@@ -435,6 +437,9 @@ function goToAccessForSelected(): void {
                 <TabsContent value="permissions" class="inspector-content">
                   <div class="permission-empty"><ShieldCheck :size="25" /><strong>Кто может публиковать?</strong><p>{{ canManage ? 'Посмотрите правила для этой области в матрице операций.' : 'Настройка правил доступна администратору.' }}</p></div>
                   <button v-if="canManage" type="button" class="secondary-button full-width" @click="goToAccessForSelected">Открыть редактор прав <ArrowRight :size="16" /></button>
+                </TabsContent>
+                <TabsContent v-if="canManage" value="athletes" class="athletes-tab-content">
+                  <AthleteGenerator :key="selected.id" :publication="selected" :demo="demoMode" />
                 </TabsContent>
               </TabsRoot>
             </template>

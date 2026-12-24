@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<LENEX version="3.0">
+  <CONSTRUCTOR name="Splash Meet Manager" version="11"><CONTACT email="test@example.org" /></CONSTRUCTOR>
+  <MEETS><MEET name="Кубок Водный" city="Казань" nation="RUS" course="SCM">
+    <SESSIONS><SESSION number="1" date="2026-12-25" daytime="09:00:00">
+      <EVENTS><EVENT eventid="1" number="1" gender="F" daytime="09:10:00">
+        <SWIMSTYLE distance="50" relaycount="1" stroke="FREE" />
+        <HEATS><HEAT heatid="2" number="3" daytime="09:16:00" /></HEATS>
+      </EVENT><EVENT eventid="2" number="2" gender="M">
+        <SWIMSTYLE distance="100" relaycount="1" stroke="BACK" />
+      </EVENT></EVENTS>
+    </SESSION></SESSIONS>
+    <CLUBS><CLUB name="МКСШОР Вода"><ATHLETES>
+      <ATHLETE athleteid="41" firstname="Арина" lastname="Соколова" birthdate="2013-04-04" gender="F">
+        <ENTRIES><ENTRY eventid="1" heatid="2" lane="4" /></ENTRIES>
+      </ATHLETE>
+      <ATHLETE athleteid="42" firstname="Павел" lastname="Иванов" birthdate="2012-01-01" gender="M">
+        <ENTRIES><ENTRY eventid="2" /></ENTRIES>
+        <RESULTS><RESULT resultid="1" eventid="2" swimtime="00:01:07.12" status="DNS" /></RESULTS>
+      </ATHLETE>
+    </ATHLETES></CLUB></CLUBS>
+  </MEET></MEETS>
+</LENEX>

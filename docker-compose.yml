@@ -108,7 +108,9 @@ services:
       FTP_PASSWORD: ${FTP_PASSWORD:?FTP_PASSWORD must be configured}
     volumes:
       - ./private/panel-state:/state
-      - ./data:/srv/ftp:ro
+      # Only panel-admin publication endpoints write athletes.html in this tree.
+      # FTP keeps owning the original Splash files and index.html.
+      - ./data:/srv/ftp
       - catalog-data:/srv/catalog:ro
     networks:
       - panel-internal

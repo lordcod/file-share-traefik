@@ -1,4 +1,6 @@
 fastapi==0.115.12
 uvicorn==0.34.3
 argon2-cffi==25.1.0
+lenexpy==3.0.2
+Jinja2==3.1.6
 
