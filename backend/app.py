@@ -407,12 +407,13 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             stored = read_publication(public_root, publication_id) or {}
         except (ValueError, OSError):
             error(503, 'Сохранённая модель временно недоступна.')
-        live = conn.execute('SELECT expected_name,identity_hash FROM athlete_live_tokens WHERE publication_id=?', (publication_id,)).fetchone()
+        live = conn.execute('SELECT expected_name,identity_hash,last_seen_at FROM athlete_live_tokens WHERE publication_id=?', (publication_id,)).fetchone()
         return {'published': page.is_file() and not page.is_symlink(),
                 'source': stored.get('source'), 'updated_at': stored.get('updatedAt'),
                 'revision': stored.get('revision'), 'live_connected': live is not None,
                 'live_expected_name': live['expected_name'] if live else None,
                 'live_bound': bool(live and live['identity_hash']),
+                'live_last_seen_at': live['last_seen_at'] if live else None,
                 'url': '/' + '/'.join(quote(
                     part, safe='') for part in publication_id.split('/')) + '/athletes.html'}
 
@@ -468,7 +469,7 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
         with write_transaction(conn):
             conn.execute('''INSERT INTO athlete_live_tokens(publication_id,token_hash,expected_name,identity_hash,created_at)
                 VALUES(?,?,?,NULL,?) ON CONFLICT(publication_id) DO UPDATE SET token_hash=excluded.token_hash,
-                expected_name=excluded.expected_name,identity_hash=NULL,created_at=excluded.created_at''',
+                expected_name=excluded.expected_name,identity_hash=NULL,created_at=excluded.created_at,last_seen_at=NULL''',
                          (payload.publication_id, digest(token), name, utc_now()))
             panel_audit(conn, request, user['username'], 'athletes.live.pair', '/' + payload.publication_id)
         return {'token': token, 'publication_id': payload.publication_id, 'expected_name': name}
@@ -481,19 +482,36 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             panel_audit(conn, request, user['username'], 'athletes.live.revoke', '/' + payload.publication_id)
         return {'revoked': True}
 
-    @app.post('/api/athletes/live/sync')
-    def sync_live(payload: LiveSync, request: Request, conn=Depends(connection)):
+    def verified_live_token(conn, publication_id, request):
         auth = request.headers.get('Authorization', '')
         if not re.fullmatch(r'Bearer [A-Za-z0-9_-]{43}', auth):
             error(401, 'Требуется ключ Live Info.')
-        token_hash = digest(auth[7:])
-        def verify_token():
-            token = conn.execute('SELECT * FROM athlete_live_tokens WHERE publication_id=? AND token_hash=?',
-                                 (payload.publication_id, token_hash)).fetchone()
-            if token is None:
-                error(401, 'Ключ Live Info недействителен для этой публикации.')
-            return token
-        token = verify_token()
+        token = conn.execute('SELECT * FROM athlete_live_tokens WHERE publication_id=? AND token_hash=?',
+                             (publication_id, digest(auth[7:]))).fetchone()
+        if token is None:
+            error(401, 'Ключ Live Info недействителен для этой публикации.')
+        return token
+
+    @app.post('/api/athletes/live/heartbeat')
+    def live_heartbeat(payload: LiveTarget, request: Request, conn=Depends(connection)):
+        with write_transaction(conn):
+            token = verified_live_token(conn, payload.publication_id, request)
+            selected_publication(payload.publication_id)
+            if not token['identity_hash']:
+                error(409, 'Сначала необходимо отправить полный снимок соревнования.')
+            try:
+                stored = read_publication(public_root, payload.publication_id) or {}
+                page = publication_location(public_root, payload.publication_id) / 'athletes.html'
+                published = stored.get('source') == 'live-info' and page.is_file() and not page.is_symlink()
+            except (ValueError, OSError):
+                error(503, 'Сохранённая модель временно недоступна.')
+            conn.execute('UPDATE athlete_live_tokens SET last_seen_at=? WHERE publication_id=?',
+                         (utc_now(), payload.publication_id))
+        return {'published': published, 'revision': stored.get('revision') if published else '', 'changed': False}
+
+    @app.post('/api/athletes/live/sync')
+    def sync_live(payload: LiveSync, request: Request, conn=Depends(connection)):
+        token = verified_live_token(conn, payload.publication_id, request)
         publication = selected_publication(payload.publication_id)
         try:
             from backend.athlete_pages.live_info import normalize_live_info
@@ -508,12 +526,12 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
                 snapshot = snapshot.model_copy(update={'standings': standings, 'records': records})
             validate_athlete_target(snapshot, publication)
             with write_transaction(conn):
-                token = verify_token()
+                token = verified_live_token(conn, payload.publication_id, request)
                 if normalized_meet_name(snapshot.meet.name) != normalized_meet_name(token['expected_name']) or (token['identity_hash'] and token['identity_hash'] != identity):
                     error(409, 'Открыто другое соревнование. Отправка остановлена.')
                 path, envelope, changed = publish_snapshot(public_root, payload.publication_id, snapshot, 'live-info')
-                conn.execute('UPDATE athlete_live_tokens SET identity_hash=? WHERE publication_id=?',
-                             (identity, payload.publication_id))
+                conn.execute('UPDATE athlete_live_tokens SET identity_hash=?,last_seen_at=? WHERE publication_id=?',
+                             (identity, utc_now(), payload.publication_id))
                 if changed:
                     panel_audit(conn, request, 'live-info', 'athletes.live.sync', path,
                                 detail=envelope['revision'])

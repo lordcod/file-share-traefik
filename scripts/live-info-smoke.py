@@ -59,6 +59,11 @@ def main():
         html, _ = request(html_url)
         assert b'id="swimtab-data"' in html and b'athletes.json' in html
         assert not post('live/sync', body, agent)['changed']
+        heartbeat = post('live/heartbeat', target, agent)
+        assert heartbeat == {'published': True, 'revision': first['revision'], 'changed': False}
+        assert request(data_url)[0] == before
+        status, _ = request(status_url, headers=admin)
+        assert json.loads(status)['live_last_seen_at']
         wrong = copy.deepcopy(body)
         wrong['resources']['/globals']['name'] = 'Wrong competition'
         post('live/sync', wrong, agent, expect=409)
@@ -71,7 +76,8 @@ def main():
         assert request(html_url)[0] == html
         post('live/revoke', target, admin)
         post('live/sync', body, agent, expect=401)
-        print('HTTPS live sync: token scope, publish, no-change, wrong meet rejection, JSON-only update, revocation OK')
+        post('live/heartbeat', target, agent, expect=401)
+        print('HTTPS live sync: token scope, publish, heartbeat, no-change, wrong meet rejection, JSON-only update, revocation OK')
     finally:
         post('live/revoke', target, admin)
         request(base + '/api/auth/logout', {}, admin)

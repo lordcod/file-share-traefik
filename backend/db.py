@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS athlete_live_tokens (
     token_hash TEXT NOT NULL UNIQUE,
     expected_name TEXT NOT NULL,
     identity_hash TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT
 );
 """
 
@@ -81,6 +82,8 @@ def init_db(path):
             raise RuntimeError("Unsupported database schema version")
         conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1;\nCOMMIT;")
         with write_transaction(conn):
+            if 'last_seen_at' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
+                conn.execute('ALTER TABLE athlete_live_tokens ADD COLUMN last_seen_at TEXT')
             for entity in ("users", "rules"):
                 largest = conn.execute(f"SELECT coalesce(max(id),0) FROM {entity}").fetchone()[0]
                 conn.execute("""INSERT INTO id_sequences(entity,last_id) VALUES(?,?)

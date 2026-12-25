@@ -272,6 +272,9 @@ def test_live_token_identity_revoke_and_equal_sources(prepared):
     status_url = '/api/athletes/status?publication_id=' + publication_id
     status = client.get(status_url).json()
     assert status['live_connected'] and not status['live_bound'] and not status['published']
+    assert status['live_last_seen_at'] is None
+    assert client.post('/api/athletes/live/heartbeat', json=target, headers=auth).status_code == 409
+    assert client.post('/api/athletes/live/heartbeat', json=target).status_code == 401
     assert token not in json.dumps(status)
     assert client.post('/api/athletes/live/sync', json={**body, 'publication_id': '2026/GNP/02'}, headers=auth).status_code == 401
     original_name = resources['/globals']['name']
@@ -287,6 +290,12 @@ def test_live_token_identity_revoke_and_equal_sources(prepared):
     assert b'PRIVATE_NOT_FOR_PUBLICATION' not in published
     assert json.loads(published)['source'] == 'live-info'
     assert client.get(status_url).json()['live_bound']
+    assert client.get(status_url).json()['live_last_seen_at']
+    heartbeat = client.post('/api/athletes/live/heartbeat', json=target, headers=auth)
+    assert heartbeat.status_code == 200
+    assert heartbeat.json() == {'published': True, 'revision': first.json()['revision'], 'changed': False}
+    assert (folder / 'athletes.json').read_bytes() == published
+    assert client.post('/api/athletes/live/heartbeat', json={'publication_id': '2026/GNP/02'}, headers=auth).status_code == 401
     repeated = client.post('/api/athletes/live/sync', json=body, headers=auth)
     assert repeated.status_code == 200 and not repeated.json()['changed']
     assert (folder / 'athletes.json').read_bytes() == published
@@ -306,6 +315,7 @@ def test_live_token_identity_revoke_and_equal_sources(prepared):
     assert (folder / 'athletes.html').read_bytes() == html  # live updates are JSON-only
     assert (folder / 'athletes.json').read_bytes() != published
     assert client.post('/api/athletes/live/revoke', json=target).json()['revoked']
+    assert client.post('/api/athletes/live/heartbeat', json=target, headers=auth).status_code == 401
     assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 401
     issued = client.post('/api/athletes/live/token', json={**target, 'expected_name': original_name})
     auth = {'Authorization': 'Bearer ' + issued.json()['token']}

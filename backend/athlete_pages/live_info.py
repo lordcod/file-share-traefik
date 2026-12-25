@@ -261,8 +261,16 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
             if cid not in club_ids:
                 club_ids.add(cid)
                 clubs.append(Club(id=cid, name=''))
+        # New agents transmit the year only. Keep compatibility with v0.1.
         born = _id(raw.get('birthdate'))
-        year = _date(born, f'athlete {aid}.birthdate').year if born else None
+        year = _optional_int(raw.get('birthyear'), 'athlete.birthyear')
+        if year is not None and not 1 <= year <= 9999:
+            raise ValueError('Некорректный год рождения спортсмена.')
+        if born:
+            legacy_year = _date(born, f'athlete {aid}.birthdate').year
+            if year is not None and year != legacy_year:
+                raise ValueError('Несогласованный год рождения спортсмена.')
+            year = legacy_year
         athletes.append(Athlete(id=athlete_links[aid], clubId=cid, last=_id(raw.get('lastname')),
                                 first=_id(raw.get('firstname')), year=year))
 

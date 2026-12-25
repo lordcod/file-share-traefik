@@ -127,6 +127,17 @@ def test_relay_without_explicit_roster_is_not_invented():
     assert 'Эстафеты без состава: 1' in snapshot.summary()['warnings']
 
 
+def test_year_only_projection_is_backward_compatible():
+    source = sample_resources()
+    original = normalize_live_info(source)
+    for athlete in source['/athletes']:
+        athlete['birthyear'] = int(athlete.pop('birthdate')[:4])
+    assert normalize_live_info(source) == original
+    source['/athletes'][0]['birthdate'] = '2013-01-01'
+    with pytest.raises(ValueError):
+        normalize_live_info(source)
+
+
 def test_qualcode_and_nonstandard_event_gender_are_not_fabricated():
     source = sample_resources()
     source['/events']['9001']['gender'] = '12'
