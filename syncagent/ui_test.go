@@ -211,7 +211,7 @@ func TestAgentRetriesThenStopsOnConflict(t *testing.T) {
 	if err := a.start("2026/A/01", strings.Repeat("x", 43)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return a.snapshot().Phase == "ready" })
+	waitFor(t, func() bool { return a.snapshot().Phase == "idle" })
 	time.Sleep(50 * time.Millisecond)
 	if sent.Load() != 2 || a.snapshot().LastSuccess != "" {
 		t.Fatal("conflict did not stop")

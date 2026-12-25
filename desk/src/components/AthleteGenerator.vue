@@ -29,6 +29,8 @@ type Status = {
   revision: string | null
   live_connected: boolean
   live_expected_name: string | null
+  live_bound?: boolean
+  live_last_seen_at?: string | null
 }
 type LiveToken = { token: string; publication_id: string; expected_name: string }
 
@@ -53,6 +55,8 @@ const liveError = ref('')
 const syncUrl = 'https://panel.swimtab.ru/api/athletes/live/sync'
 const controlsBusy = computed(() => busy.value || liveBusy.value || loadingStatus.value)
 let generation = 0
+let statusTimer: ReturnType<typeof setInterval> | undefined
+let statusPolling = false
 type FilePicker = (options: { multiple: boolean; types: { description: string; accept: Record<string, string[]> }[] }) => Promise<FileSystemFileHandle[]>
 const filePicker = (window as Window & { showOpenFilePicker?: FilePicker }).showOpenFilePicker
 const fileHandle = shallowRef<FileSystemFileHandle | null>(null)
@@ -123,9 +127,27 @@ async function loadStatus(restoreName = false): Promise<void> {
   }
 }
 
+async function refreshLiveStatus(): Promise<void> {
+  if (props.demo || source.value !== 'live-info' || controlsBusy.value || statusPolling || document.hidden) return
+  const sequence = generation
+  statusPolling = true
+  try {
+    const result = await api<Status>('/athletes/status?publication_id=' + encodeURIComponent(props.publication.id))
+    if (sequence !== generation || source.value !== 'live-info' || controlsBusy.value) return
+    status.value = result
+    existing.value = result.published
+    if (!result.live_connected) liveToken.value = ''
+  } catch {
+    // Do not discard the current form or one-time token on a transient outage.
+  } finally { statusPolling = false }
+}
+
 watch(() => props.publication.id, () => { reset(); void loadStatus(true) }, { flush: 'sync' })
-onMounted(() => { void loadStatus(true) })
-onUnmounted(() => { generation++; stopWatching() })
+onMounted(() => {
+  void loadStatus(true)
+  statusTimer = setInterval(() => { void refreshLiveStatus() }, 15000)
+})
+onUnmounted(() => { generation++; stopWatching(); if (statusTimer !== undefined) clearInterval(statusTimer) })
 
 function chooseSource(next: Source): void {
   if (controlsBusy.value || source.value === next) return
@@ -434,7 +456,8 @@ async function pollFile(): Promise<void> {
       </section>
       <section class="maker-step" aria-labelledby="maker-token-heading">
         <div class="maker-step-header"><span class="maker-number">2</span><div><h4 id="maker-token-heading">Подключение</h4><p>Создайте токен для отправки данных из Live Info.</p></div></div>
-        <p v-if="status?.live_connected === true" class="maker-muted">Токен настроен. Это не подтверждает, что агент сейчас запущен.</p>
+        <p v-if="status?.live_connected && status.live_last_seen_at" class="maker-muted">Последний сигнал агента: {{ publishTimeText(status.live_last_seen_at) }}. <span v-if="status.live_bound">Привязка подтверждена.</span></p>
+        <p v-else-if="status?.live_connected === true" class="maker-muted">Токен настроен. Это не подтверждает, что агент сейчас запущен.</p>
         <p v-else-if="status?.live_connected === false" class="maker-muted">Токен не настроен.</p>
         <p v-else-if="!demo" class="maker-muted">Состояние подключения пока неизвестно.</p>
         <p class="maker-hint">При создании нового токена предыдущий перестанет действовать.</p>
@@ -456,13 +479,13 @@ async function pollFile(): Promise<void> {
       <section class="maker-step maker-last" aria-labelledby="maker-sync-heading">
         <div class="maker-step-header"><span class="maker-number">3</span><div><h4 id="maker-sync-heading">Подключить агент</h4><p>Запустите SwimTab Sync на компьютере с Meet Manager и выберите найденное соревнование.</p></div></div>
         <div class="maker-agent-links" v-if="!demo">
-          <a href="https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.1.0/SwimTab-Sync.exe" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync.exe <IconArrowUpRight :size="14" /></a>
+          <a href="https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.0/SwimTab-Sync.exe" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync.exe <IconArrowUpRight :size="14" /></a>
           <a href="http://127.0.0.1:18765/" target="_blank" rel="noopener noreferrer">Открыть запущенный агент <IconArrowUpRight :size="14" /></a>
         </div>
         <div class="maker-address"><span>URL СИНХРОНИЗАЦИИ</span><code>{{ syncUrl }}</code></div>
         <div class="maker-address maker-config"><span>ID ПУБЛИКАЦИИ</span><code>{{ publication.id }}</code></div>
         <div class="maker-address maker-config"><span>АДРЕС СТРАНИЦЫ</span><code>/{{ publication.id }}/athletes.html</code></div>
-        <p class="maker-muted">Страница обновляется после успешной передачи данных агентом.</p>
+        <p class="maker-muted">Страница обновляется после успешной передачи данных агентом. Сохранение подключения и запуск при входе в Windows настраиваются в самом агенте.</p>
         <button v-if="!demo" type="button" class="maker-watch-button" :disabled="controlsBusy" @click="loadStatus()">Обновить состояние</button>
       </section>
     </template>

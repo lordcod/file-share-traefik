@@ -63,7 +63,19 @@ func (s sender) Send(ctx context.Context, publicationID, token string, resources
 	if len(body) > 21*1024*1024 {
 		return sendReceipt{}, &sendError{message: "Снимок Live Info превышает допустимый размер 21 МБ."}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(body))
+	return s.request(ctx, s.endpoint, token, body, false)
+}
+
+func (s sender) Heartbeat(ctx context.Context, publicationID, token string) (sendReceipt, error) {
+	body, err := json.Marshal(map[string]string{"publication_id": publicationID})
+	if err != nil {
+		return sendReceipt{}, &sendError{message: "Неверная публикация."}
+	}
+	return s.request(ctx, strings.TrimSuffix(s.endpoint, "/sync")+"/heartbeat", token, body, true)
+}
+
+func (s sender) request(ctx context.Context, endpoint, token string, body []byte, heartbeat bool) (sendReceipt, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return sendReceipt{}, &sendError{message: "Не удалось подготовить запрос."}
 	}
@@ -86,7 +98,7 @@ func (s sender) Send(ctx context.Context, publicationID, token string, resources
 		return sendReceipt{}, &sendError{code: resp.StatusCode, message: fmt.Sprintf("Сервер отклонил данные (HTTP %d). Проверьте источник и публикацию.", resp.StatusCode)}
 	}
 	var receipt sendReceipt
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&receipt); err != nil || !receipt.Published || receipt.Revision == "" {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&receipt); err != nil || (!heartbeat && (!receipt.Published || receipt.Revision == "")) {
 		return sendReceipt{}, &sendError{retry: true, message: "Сервер не подтвердил публикацию."}
 	}
 	return receipt, nil
@@ -173,18 +185,37 @@ func run() error {
 		return fmt.Errorf("не удалось открыть локальную панель %s: %w", uiAddress, err)
 	}
 	defer listener.Close()
+	store, _ := platformStore()
+	startupOn, startupErr := startupEnabled()
+	var startup func(bool) error
+	if startupErr == nil {
+		startup = setStartup
+	}
+	remote := newSender(syncURL)
 	agent, err := newAgent(source, agentDeps{
 		inspect: Inspect, catalog: func(ctx context.Context) ([]CatalogEntry, error) { return FetchCatalog(ctx, catalogURL) },
-		match: MatchCatalog, collect: Collect, send: newSender(syncURL).Send,
+		match: MatchCatalog, collect: Collect, send: remote.Send, heartbeat: remote.Heartbeat,
+		store: store, startup: startup, startupOn: startupOn,
 		interval: syncInterval, maxBackoff: maxBackoff,
 	}, cancel)
 	if err != nil {
 		return err
 	}
 	server := &http.Server{Handler: agent, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 90 * time.Second, IdleTimeout: 30 * time.Second}
+	trayCleanup, trayErr := startTray(ctx, func() {
+		if err := openUI(); err != nil {
+			showLaunchError("Не удалось открыть браузер.")
+		}
+	}, agent.stop, cancel, func() string { return agent.snapshot().Message })
+	if trayErr != nil {
+		showLaunchError("Не удалось запустить значок SwimTab. Управление доступно в браузере.")
+	} else if trayCleanup != nil {
+		defer trayCleanup()
+	}
+	agent.resumeSaved()
 	go func() {
 		<-ctx.Done()
-		agent.stop()
+		agent.shutdown()
 		shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
 		defer done()
 		_ = server.Shutdown(shutdown)

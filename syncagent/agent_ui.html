@@ -19,6 +19,7 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 #phase{font-size:12px;font-weight:650;background:#e8f0f7;color:#41647c;padding:4px 8px;border-radius:5px}
 #error{color:#a33630;background:#fff0ee;border:1px solid #f1d6d2;padding:10px;border-radius:6px;white-space:pre-wrap}
 .actions{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}.actions .primary{flex:1}
+.check{display:flex;align-items:center;gap:8px}.check input{width:17px;min-height:17px;height:17px;flex:none;margin:0;padding:0;accent-color:#166a9d}
 [hidden]{display:none!important}@media(max-width:500px){main{margin:20px auto;padding:0 12px 24px}.card{padding:15px}.row{flex-wrap:wrap}.row input{flex-basis:100%}}
 </style>
 </head>
@@ -44,6 +45,18 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 <p class="muted">Откройте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>, выберите эту публикацию → «Мой старт» → Live Info. Создайте ключ для обнаруженного названия соревнования.</p>
 <label for="token">Ключ Live Info</label>
 <input id="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из панели">
+<p id="savedHint" class="muted" hidden></p>
+<div id="pairingOptions" hidden>
+  <label class="check"><input id="remember" type="checkbox"> Запомнить подключение на этом компьютере</label>
+  <label class="check"><input id="resume" type="checkbox"> Возобновлять синхронизацию при запуске агента</label>
+  <p class="muted">Ключ хранится в зашифрованном виде в профиле Windows. Автовозобновление действует только для этого соревнования и публикации. «Остановить» отключает его до нового запуска синхронизации.</p>
+  <button id="forget" type="button" hidden>Удалить сохранённое подключение</button>
+</div>
+<div id="startupOptions" hidden>
+  <label class="check"><input id="startup" type="checkbox"> Запускать агент при входе в Windows</label>
+  <p class="muted">Автозапуск сам по себе не включает синхронизацию.</p>
+</div>
+<p class="muted" id="configError" role="alert" hidden></p>
 <div class="actions"><button id="start" type="button" class="primary">Запустить синхронизацию</button><button id="stop" type="button">Остановить</button></div>
 </section>
 <section class="card status" aria-live="polite">
@@ -66,8 +79,16 @@ function controls(){
   $("search").disabled=locked||!state.Catalog?.length;
   $("publication").disabled=locked||!state.Catalog?.length;
   $("token").disabled=locked;
-  $("start").disabled=locked||!selected||!$("token").value.trim()||$("source").value.trim()!==state.Source;
-  $("stop").disabled=!active(state)||state.Phase==="stopping"||busy||exited;
+  const savedUsable=state.SavedUsable&&selected===state.SavedPublication;
+  $("start").disabled=locked||!selected||(!$("token").value.trim()&&!savedUsable)||$("source").value.trim()!==state.Source;
+  $("remember").disabled=locked;
+  $("resume").disabled=locked||!$("remember").checked;
+  $("startup").disabled=busy||exited;
+  $("forget").disabled=locked;
+  $("savedHint").hidden=!state.SavedPublication;
+  $("savedHint").textContent=savedUsable?"Можно использовать сохранённый ключ для этой публикации, оставив поле пустым.":"Сохранённое подключение: "+(state.SavedPublication||"")+". Для другой привязки нужен новый ключ.";
+  $("token").placeholder=savedUsable?"Сохранённый ключ (не показывается)":"Ключ из панели";
+  $("stop").disabled=(!active(state)&&!state.ResumeEnabled)||state.Phase==="stopping"||busy||exited;
   $("exit").disabled=busy||exited;
   $("selectedId").textContent=selected||"—";
 }
@@ -85,7 +106,13 @@ function options(){
 function render(next){
   const was=state;
   state=next;
-  if(!initialized){$("source").value=next.Source;initialized=true}
+  if(!initialized){$("source").value=next.Source;$("remember").checked=!!next.SavedPublication;$("resume").checked=!!next.ResumeEnabled;initialized=true}
+  if(was?.ResumeEnabled&&!next.ResumeEnabled)$("resume").checked=false;
+  $("pairingOptions").hidden=!next.RememberAvailable;
+  $("startupOptions").hidden=!next.StartupAvailable;
+  $("startup").checked=!!next.StartupEnabled;
+  $("forget").hidden=!next.SavedPublication;
+  $("configError").hidden=!next.ConfigError;$("configError").textContent=next.ConfigError||"";
   if(next.Phase==="detecting"||(!next.Meet&&was?.Meet)) {$("token").value="";selected="";$("search").value=""}
   const key=JSON.stringify([next.Source,next.Meet,next.Catalog,next.Matches]);
   if(key!==catalogKey||(!active(next)&&was?.Phase==="detecting")){
@@ -129,7 +156,11 @@ $("search").addEventListener("input",options);
 $("publication").addEventListener("change",()=>{selected=$("publication").value;$("token").value="";controls()});
 $("source").addEventListener("input",()=>{$("token").value="";controls()});
 $("token").addEventListener("input",controls);
-$("start").addEventListener("click",()=>{const token=$("token").value;$("token").value="";action("/start",{PublicationID:selected,Token:token})});
+$("remember").addEventListener("change",()=>{if(!$("remember").checked)$("resume").checked=false;controls()});
+$("resume").addEventListener("change",controls);
+$("startup").addEventListener("change",()=>action("/startup",{Enabled:$("startup").checked}));
+$("forget").addEventListener("click",()=>{$("remember").checked=false;$("resume").checked=false;action("/forget",{})});
+$("start").addEventListener("click",()=>{const token=$("token").value;$("token").value="";action("/start",{PublicationID:selected,Token:token,Remember:$("remember").checked,Resume:$("resume").checked})});
 $("stop").addEventListener("click",()=>action("/stop",{}));
 $("exit").addEventListener("click",()=>action("/exit",{}));
 refresh();setInterval(refresh,1500);

@@ -24,6 +24,11 @@ type agentDeps struct {
 	match                func(MeetIdentity, []CatalogEntry) []CatalogEntry
 	collect              func(context.Context, string, MeetIdentity) (map[string]json.RawMessage, string, error)
 	send                 func(context.Context, string, string, map[string]json.RawMessage) (sendReceipt, error)
+	heartbeat            func(context.Context, string, string) (sendReceipt, error)
+	heartbeatInterval    time.Duration
+	store                pairingStore
+	startup              func(bool) error
+	startupOn            bool
 	interval, maxBackoff time.Duration
 }
 
@@ -40,17 +45,24 @@ type publicEntry struct {
 	SessionDates []string
 }
 type publicState struct {
-	Source      string
-	Meet        *publicMeet
-	Catalog     []publicEntry
-	Matches     []string
-	Selected    string
-	Phase       string
-	Message     string
-	LastSuccess string
-	Revision    string
-	Sent        int
-	Panel       string
+	Source            string
+	Meet              *publicMeet
+	Catalog           []publicEntry
+	Matches           []string
+	Selected          string
+	Phase             string
+	Message           string
+	LastSuccess       string
+	Revision          string
+	Sent              int
+	Panel             string
+	RememberAvailable bool
+	SavedPublication  string
+	SavedUsable       bool
+	ResumeEnabled     bool
+	StartupAvailable  bool
+	StartupEnabled    bool
+	ConfigError       string
 }
 
 type agent struct {
@@ -61,6 +73,7 @@ type agent struct {
 	state    publicState
 	identity MeetIdentity
 	cancel   context.CancelFunc
+	saved    *pairing
 }
 
 func newAgent(source string, deps agentDeps, exit func()) (*agent, error) {
@@ -74,8 +87,97 @@ func newAgent(source string, deps agentDeps, exit func()) (*agent, error) {
 	if deps.maxBackoff < deps.interval {
 		deps.maxBackoff = maxBackoff
 	}
-	return &agent{deps: deps, csrf: hex.EncodeToString(secret[:]), exit: exit,
-		state: publicState{Source: source, Phase: "idle", Message: "Обнаружьте соревнование в Live Info.", Panel: panelURL}}, nil
+	if deps.heartbeatInterval <= 0 {
+		deps.heartbeatInterval = 30 * time.Second
+	}
+	a := &agent{deps: deps, csrf: hex.EncodeToString(secret[:]), exit: exit,
+		state: publicState{Source: source, Phase: "idle", Message: "Обнаружьте соревнование в Live Info.", Panel: panelURL, RememberAvailable: deps.store != nil, StartupAvailable: deps.startup != nil, StartupEnabled: deps.startupOn}}
+	if deps.store != nil {
+		p, err := deps.store.Load()
+		if err != nil {
+			a.state.ConfigError = "Сохранённое подключение не удалось прочитать. Настройте его заново."
+		} else if p != nil && p.valid() {
+			a.saved = p
+			a.state.Source = p.Source
+			a.updateSavedLocked()
+		}
+	}
+	return a, nil
+}
+
+func (a *agent) updateSavedLocked() {
+	a.state.SavedPublication = ""
+	a.state.SavedUsable = false
+	a.state.ResumeEnabled = false
+	if a.saved != nil {
+		a.state.SavedPublication = a.saved.PublicationID
+		a.state.ResumeEnabled = a.saved.Resume
+		a.state.SavedUsable = a.saved.valid() && a.saved.Source == a.state.Source && identityEqual(a.saved.Identity, a.identity)
+	}
+}
+
+// Invalidate automatic resume before changing a binding, or explicitly stopping.
+// If an update fails, removing the file is a safer fallback.
+func (a *agent) disarmLocked() error {
+	if a.saved == nil || !a.saved.Resume {
+		return nil
+	}
+	p := *a.saved
+	p.Resume = false
+	if err := a.deps.store.Save(p); err != nil {
+		if clearErr := a.deps.store.Clear(); clearErr != nil {
+			a.state.ConfigError = "Не удалось отключить сохранённое автоподключение на диске. Удалите сохранённую привязку."
+			return errors.New(a.state.ConfigError)
+		}
+		a.saved = nil
+		a.state.ConfigError = "Сохранённое подключение удалено из-за ошибки записи."
+	} else {
+		a.saved = &p
+	}
+	a.updateSavedLocked()
+	return nil
+}
+
+func (a *agent) rememberLocked(p pairing) error {
+	if err := a.deps.store.Save(p); err != nil {
+		a.state.ConfigError = "Не удалось сохранить подключение."
+		return errors.New(a.state.ConfigError)
+	}
+	a.saved = &p
+	a.state.ConfigError = ""
+	a.updateSavedLocked()
+	return nil
+}
+
+func (a *agent) forget() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.activeLocked() || a.state.Phase == "detecting" {
+		return errors.New("Сначала остановите синхронизацию.")
+	}
+	if a.deps.store == nil {
+		return errors.New("Сохранение недоступно.")
+	}
+	if err := a.deps.store.Clear(); err != nil {
+		return errors.New("Не удалось удалить сохранённое подключение.")
+	}
+	a.saved = nil
+	a.state.ConfigError = ""
+	a.updateSavedLocked()
+	return nil
+}
+
+func (a *agent) loginStartup(enabled bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.deps.startup == nil {
+		return errors.New("Автозапуск недоступен.")
+	}
+	if err := a.deps.startup(enabled); err != nil {
+		return errors.New("Не удалось изменить автозапуск Windows.")
+	}
+	a.state.StartupEnabled = enabled
+	return nil
 }
 
 func (a *agent) snapshot() publicState {
@@ -97,6 +199,10 @@ func (a *agent) detect(ctx context.Context, source string) error {
 		a.mu.Unlock()
 		return errors.New("Сначала остановите синхронизацию.")
 	}
+	if err := a.disarmLocked(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	a.identity = MeetIdentity{}
 	a.state.Source = base
 	a.state.Meet = nil
@@ -106,6 +212,7 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	a.state.LastSuccess = ""
 	a.state.Revision = ""
 	a.state.Sent = 0
+	a.updateSavedLocked()
 	a.state.Phase = "detecting"
 	a.state.Message = "Проверяем Live Info и каталог..."
 	a.mu.Unlock()
@@ -143,11 +250,21 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	a.state.Meet = &publicMeet{Name: identity.Name, City: identity.City, Number: identity.Number, Dates: identity.Dates}
 	a.state.Catalog = catalog
 	a.state.Matches = matchIDs
+	a.updateSavedLocked()
 	a.state.Phase = "ready"
 	a.state.Message = "Выберите публикацию и введите ключ из панели."
 	if len(matches) == 1 {
 		a.state.Selected = matches[0].ID
 		a.state.Message = "Найдено одно совпадение. Проверьте публикацию перед запуском."
+	}
+	if a.state.SavedUsable {
+		for _, entry := range catalog {
+			if entry.ID == a.saved.PublicationID {
+				a.state.Selected = entry.ID
+				a.state.Message = "Найдена сохранённая привязка. Проверьте её и нажмите «Запустить синхронизацию»."
+				break
+			}
+		}
 	}
 	return nil
 }
@@ -155,10 +272,11 @@ func (a *agent) detect(ctx context.Context, source string) error {
 var tokenPattern = regexp.MustCompile("^[A-Za-z0-9_-]{43}$")
 
 func (a *agent) start(publicationID, token string) error {
+	return a.startWithOptions(publicationID, token, false, false)
+}
+
+func (a *agent) startWithOptions(publicationID, token string, remember, resume bool) error {
 	token = strings.TrimSpace(token)
-	if !tokenPattern.MatchString(token) {
-		return errors.New("Введите ключ Live Info из панели SwimTab (43 символа).")
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.activeLocked() || a.state.Phase == "detecting" {
@@ -177,6 +295,28 @@ func (a *agent) start(publicationID, token string) error {
 	if !found {
 		return errors.New("Выберите публикацию из каталога.")
 	}
+	if token == "" && a.saved != nil && a.state.SavedUsable && a.saved.PublicationID == publicationID {
+		token = a.saved.Token
+	}
+	if !tokenPattern.MatchString(token) {
+		return errors.New("Введите ключ Live Info из панели SwimTab (43 символа).")
+	}
+	if resume && !remember {
+		return errors.New("Для автовозобновления необходимо сохранить подключение.")
+	}
+	if remember && (a.deps.store == nil || !(pairing{Source: a.state.Source, PublicationID: publicationID, Identity: a.identity, Token: token}).valid()) {
+		return errors.New("Не удалось подтвердить стабильную привязку для сохранения.")
+	}
+	if err := a.disarmLocked(); err != nil {
+		return err
+	}
+	if !remember && a.saved != nil {
+		if err := a.deps.store.Clear(); err != nil {
+			return errors.New("Не удалось удалить сохранённое подключение.")
+		}
+		a.saved = nil
+		a.updateSavedLocked()
+	}
 	// Never carry success metadata from a different target into a new run.
 	if a.state.Selected != publicationID {
 		a.state.LastSuccess = ""
@@ -188,18 +328,56 @@ func (a *agent) start(publicationID, token string) error {
 	a.state.Message = "Получаем первый снимок Live Info..."
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
-	go a.syncLoop(ctx, a.state.Source, a.identity, publicationID, token)
+	var pending *pairing
+	if remember {
+		pending = &pairing{Source: a.state.Source, PublicationID: publicationID, Identity: a.identity, Token: token, Resume: resume}
+	}
+	go a.syncLoop(ctx, a.state.Source, a.identity, publicationID, token, pending, false)
 	return nil
 }
 
 func (a *agent) stop() {
+	_ = a.stopExplicit()
+}
+
+func (a *agent) stopExplicit() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	err := a.disarmLocked()
+	a.cancelLocked()
+	return err
+}
+
+func (a *agent) shutdown() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cancelLocked()
+}
+
+func (a *agent) cancelLocked() {
 	if a.cancel != nil {
 		a.state.Phase = "stopping"
 		a.state.Message = "Останавливаем синхронизацию..."
 		a.cancel()
 	}
+}
+
+func (a *agent) resumeSaved() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.activeLocked() || a.saved == nil || !a.saved.Resume || !a.saved.valid() {
+		return
+	}
+	p := *a.saved
+	a.state.Source = p.Source
+	a.state.Selected = p.PublicationID
+	a.state.Meet = &publicMeet{Name: p.Identity.Name, City: p.Identity.City, Number: p.Identity.Number, Dates: p.Identity.Dates}
+	a.state.Catalog = []publicEntry{{ID: p.PublicationID, Title: p.Identity.Name}}
+	a.state.Phase = "retry"
+	a.state.Message = "Проверяем сохранённое соревнование перед возобновлением."
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancel = cancel
+	go a.syncLoop(ctx, p.Source, p.Identity, p.PublicationID, p.Token, nil, true)
 }
 
 func (a *agent) setProgress(phase, message string) {
@@ -211,26 +389,59 @@ func (a *agent) setProgress(phase, message string) {
 	}
 }
 
-func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdentity, publicationID, token string) {
+func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdentity, publicationID, token string, pending *pairing, verify bool) {
 	defer func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.state.Phase == "stopping" || ctx.Err() != nil {
 			a.state.Phase = "ready"
 			a.state.Message = "Синхронизация остановлена. Последняя публикация сохранена."
+			if a.identity.Name == "" {
+				a.state.Phase = "idle"
+				a.state.Meet = nil
+				a.state.Catalog = nil
+				a.state.Matches = nil
+				a.state.Selected = ""
+				a.updateSavedLocked()
+			}
 		}
 		a.cancel()
 		a.cancel = nil
 	}()
 	lastHash := ""
 	haveSuccess := false
+	var lastHeartbeat time.Time
+	lastRevision := ""
 	delay := a.deps.interval
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		collectCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		resources, hash, err := a.deps.collect(collectCtx, source, expected)
+		var resources map[string]json.RawMessage
+		var hash string
+		var err error
+		if verify {
+			var actual MeetIdentity
+			actual, err = a.deps.inspect(collectCtx, source)
+			if err == nil {
+				if actual.Fingerprint == "" || !identityEqual(expected, actual) {
+					err = ErrMeetChanged
+				} else {
+					verify = false
+					a.mu.Lock()
+					if ctx.Err() == nil {
+						a.identity = actual
+						a.state.Meet = &publicMeet{Name: actual.Name, City: actual.City, Number: actual.Number, Dates: actual.Dates}
+						a.updateSavedLocked()
+					}
+					a.mu.Unlock()
+				}
+			}
+		}
+		if err == nil {
+			resources, hash, err = a.deps.collect(collectCtx, source, expected)
+		}
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -238,6 +449,7 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 		if errors.Is(err, ErrMeetChanged) {
 			a.mu.Lock()
 			if a.state.Phase != "stopping" {
+				_ = a.disarmLocked()
 				a.identity = MeetIdentity{}
 				a.state.Phase = "idle"
 				a.state.Message = "В Meet Manager открыто другое соревнование. Отправка остановлена. Выполните обнаружение заново."
@@ -245,6 +457,7 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 				a.state.Catalog = nil
 				a.state.Matches = nil
 				a.state.Selected = ""
+				a.updateSavedLocked()
 			}
 			a.mu.Unlock()
 			return
@@ -252,8 +465,31 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 		if err != nil {
 			a.setProgress("retry", "Live Info временно недоступен или снимок неполный. Повторим получение данных.")
 		} else if haveSuccess && hash != "" && hash == lastHash {
-			delay = a.deps.interval
-			a.setProgress("running", "Данные не изменились. Ожидаем обновления.")
+			if a.deps.heartbeat != nil && time.Since(lastHeartbeat) >= a.deps.heartbeatInterval {
+				lastHeartbeat = time.Now()
+				receipt, e := a.deps.heartbeat(ctx, publicationID, token)
+				if ctx.Err() != nil {
+					return
+				}
+				if e != nil {
+					var failure *sendError
+					if errors.As(e, &failure) && !failure.retry {
+						a.bindingFailed(failure)
+						return
+					}
+					a.setProgress("retry", "Нет подтверждения связи с сервером. Повторим проверку.")
+				} else if !receipt.Published || receipt.Revision != lastRevision {
+					haveSuccess = false
+					delay = a.deps.interval
+					a.setProgress("running", "Версия на сервере изменилась. Передадим полный снимок.")
+				} else {
+					delay = a.deps.interval
+					a.setProgress("running", "Данные не изменились. Связь с сервером подтверждена.")
+				}
+			} else if a.snapshot().Phase != "retry" {
+				delay = a.deps.interval
+				a.setProgress("running", "Данные не изменились. Ожидаем обновления.")
+			}
 		} else {
 			receipt, err := a.deps.send(ctx, publicationID, token, resources)
 			if ctx.Err() != nil {
@@ -262,6 +498,8 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 			if err == nil {
 				lastHash = hash
 				haveSuccess = true
+				lastRevision = receipt.Revision
+				lastHeartbeat = time.Now()
 				delay = a.deps.interval
 				a.mu.Lock()
 				if a.state.Phase != "stopping" {
@@ -270,12 +508,16 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 					a.state.LastSuccess = time.Now().Format(time.RFC3339)
 					a.state.Revision = receipt.Revision
 					a.state.Sent++
+					if pending != nil {
+						_ = a.rememberLocked(*pending)
+						pending = nil
+					}
 				}
 				a.mu.Unlock()
 			} else {
 				var failure *sendError
 				if errors.As(err, &failure) && !failure.retry {
-					a.setProgress("ready", failure.message)
+					a.bindingFailed(failure)
 					return
 				}
 				message := "Не удалось передать данные. Повторим попытку."
@@ -298,6 +540,35 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 				delay = a.deps.maxBackoff
 			}
 		}
+	}
+}
+
+func (a *agent) bindingFailed(failure *sendError) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.state.Phase == "stopping" {
+		return
+	}
+	_ = a.disarmLocked()
+	if failure.code == 401 && a.saved != nil && a.saved.PublicationID == a.state.Selected {
+		if err := a.deps.store.Clear(); err != nil {
+			a.saved.Token = ""
+			a.state.ConfigError = "Не удалось удалить недействительный ключ с диска."
+		} else {
+			a.saved = nil
+		}
+		a.updateSavedLocked()
+	}
+	a.state.Phase = "ready"
+	a.state.Message = failure.message
+	if failure.code == 409 {
+		a.identity = MeetIdentity{}
+		a.state.Phase = "idle"
+		a.state.Meet = nil
+		a.state.Catalog = nil
+		a.state.Matches = nil
+		a.state.Selected = ""
+		a.updateSavedLocked()
 	}
 }
 
@@ -362,14 +633,24 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = a.detect(r.Context(), body.Source)
 		}
 	case "/start":
-		var body struct{ PublicationID, Token string }
+		var body struct {
+			PublicationID, Token string
+			Remember, Resume     bool
+		}
 		if err = decodeBody(w, r, &body); err == nil {
-			err = a.start(body.PublicationID, body.Token)
+			err = a.startWithOptions(body.PublicationID, body.Token, body.Remember, body.Resume)
 		}
 	case "/stop":
-		a.stop()
+		err = a.stopExplicit()
+	case "/forget":
+		err = a.forget()
+	case "/startup":
+		var body struct{ Enabled bool }
+		if err = decodeBody(w, r, &body); err == nil {
+			err = a.loginStartup(body.Enabled)
+		}
 	case "/exit":
-		a.stop()
+		a.shutdown()
 		jsonResponse(w, 200, map[string]bool{"ok": true})
 		if a.exit != nil {
 			a.exit()

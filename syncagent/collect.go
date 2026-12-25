@@ -594,16 +594,35 @@ func Collect(ctx context.Context, base string, expected MeetIdentity) (map[strin
 	if !identityEqual(initial, final) {
 		return nil, "", fmt.Errorf("%w: stable identity changed during collection", ErrMeetChanged)
 	}
-	if !sameSemantic(resources["/globals"], endGlobals) ||
-		!sameSemantic(resources["/events"], endEvents) ||
-		!sameSemantic(resources["/events/bysession"], endSessions) {
+	// Changes outside the public projection (contact details, licenses,
+	// birthdays below year precision, volatile metadata) must not invalidate
+	// the snapshot or trigger a redundant upload.
+	before, err := projectResources(resources)
+	if err != nil {
+		return nil, "", err
+	}
+	globalFinal, err := projectResource("/globals", endGlobals)
+	if err != nil {
+		return nil, "", err
+	}
+	eventsFinal, err := projectResource("/events", endEvents)
+	if err != nil {
+		return nil, "", err
+	}
+	sessionsFinal, err := projectResource("/events/bysession", endSessions)
+	if err != nil {
+		return nil, "", err
+	}
+	if !sameSemantic(before["/globals"], globalFinal) ||
+		!sameSemantic(before["/events"], eventsFinal) ||
+		!sameSemantic(before["/events/bysession"], sessionsFinal) {
 		return nil, "", fmt.Errorf("%w: schedule or programme changed during collection; retry", ErrIncomplete)
 	}
-	hash, err := semanticHash(resources)
+	hash, err := semanticHash(before)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: hashing failed: %v", ErrIncomplete, err)
 	}
-	return resources, hash, nil
+	return before, hash, nil
 }
 
 func sortedDateSet(dates []string) []string {

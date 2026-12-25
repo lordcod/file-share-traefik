@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -95,8 +96,8 @@ func TestInspectCollectCompleteAndSequential(t *testing.T) {
 	if !reflect.DeepEqual(*paths, want) {
 		t.Fatalf("GET order: got %v, want %v", *paths, want)
 	}
-	if string(resources["/events"]) != sampleReplies()["/events"] {
-		t.Fatal("raw JSON must be retained for server normalization")
+	if !json.Valid(resources["/events"]) || bytes.Contains(resources["/events"], []byte("lastupdate")) {
+		t.Fatal("collector must send the sanitized event projection, without volatile metadata")
 	}
 }
 

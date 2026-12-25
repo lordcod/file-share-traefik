@@ -1,0 +1,96 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+)
+
+type pairing struct {
+	Source        string
+	PublicationID string
+	Identity      MeetIdentity
+	Token         string
+	Resume        bool
+}
+
+func (p pairing) valid() bool {
+	base, err := validateBase(p.Source)
+	return err == nil && base == p.Source && p.PublicationID != "" && tokenPattern.MatchString(p.Token) && p.Identity.Fingerprint != "" && p.Identity.Anchor != "" && p.Identity.Name != "" && len(p.Identity.Dates) > 0
+}
+
+type pairingStore interface {
+	Load() (*pairing, error)
+	Save(pairing) error
+	Clear() error
+}
+type configStore struct {
+	path               string
+	protect, unprotect func([]byte) ([]byte, error)
+}
+
+func (s configStore) Load() (*pairing, error) {
+	f, err := os.Open(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	encrypted, err := io.ReadAll(io.LimitReader(f, 1<<20+1))
+	if err != nil || len(encrypted) > 1<<20 {
+		return nil, errors.New("invalid pairing file")
+	}
+	plain, err := s.unprotect(encrypted)
+	if err != nil {
+		return nil, errors.New("cannot decrypt pairing")
+	}
+	defer clear(plain)
+	var p pairing
+	if json.Unmarshal(plain, &p) != nil || !p.valid() {
+		return nil, errors.New("invalid pairing")
+	}
+	return &p, nil
+}
+func (s configStore) Save(p pairing) error {
+	if !p.valid() {
+		return errors.New("invalid pairing")
+	}
+	plain, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	encrypted, err := s.protect(plain)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(s.path), "pairing-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(encrypted); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), s.path)
+}
+func (s configStore) Clear() error {
+	err := os.Remove(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
