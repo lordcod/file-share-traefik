@@ -203,11 +203,28 @@ func run() error {
 		os.Args = os.Args[:1]
 	}
 	inspect := flag.Bool("inspect", false, "обнаружить соревнование и вывести каталог без публикации")
+	installerStop := flag.Bool("installer-stop", false, "штатное завершение работающего Sync перед обновлением")
+	installerCheck := flag.Bool("installer-check", false, "проверка работающего Sync перед установкой")
 	noOpen := flag.Bool("no-open", false, "не открывать браузер")
 	base := flag.String("source", defaultSource, "адрес Live Info")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
+	if *installerCheck {
+		running, err := checkForInstall(ctx)
+		if err != nil {
+			return err
+		}
+		if running {
+			os.Exit(2)
+		}
+		return nil
+	}
+	if *installerStop {
+		// Installer has obtained consent before calling this maintenance command.
+		// It must never start another agent, send data or disarm the saved pairing.
+		return stopForInstall(ctx)
+	}
 	if *inspect {
 		inspectCtx, stop := context.WithTimeout(ctx, 60*time.Second)
 		defer stop()
@@ -297,7 +314,7 @@ func run() error {
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		if !strings.Contains(strings.Join(os.Args[1:], " "), "--inspect") {
+		if !strings.Contains(strings.Join(os.Args[1:], " "), "--inspect") && !strings.Contains(strings.Join(os.Args[1:], " "), "--installer-") {
 			showLaunchError(err.Error())
 		}
 		os.Exit(1)

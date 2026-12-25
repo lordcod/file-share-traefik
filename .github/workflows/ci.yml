@@ -102,3 +102,146 @@ jobs:
         with:
           name: SwimTab-Sync-windows-amd64
           path: syncagent/SwimTab-Sync.exe
+
+  syncagent-installer:
+    needs: syncagent
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      INSTALLER_VERSION: '0.2.5'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: SwimTab-Sync-windows-amd64
+          path: installer-input
+      - name: Locate Inno Setup compiler
+        shell: pwsh
+        run: |
+          function Find-Compiler {
+            $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($command) { return $command.Source }
+            foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+              foreach ($version in @('6', '7')) {
+                $candidate = Join-Path $root "Inno Setup $version\ISCC.exe"
+                if (Test-Path -LiteralPath $candidate) { return $candidate }
+              }
+            }
+          }
+          $compiler = Find-Compiler
+          if (!$compiler) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+            $compiler = Find-Compiler
+          }
+          if (!$compiler) { throw 'ISCC.exe not found' }
+          "INNO_COMPILER=$compiler" >> $env:GITHUB_ENV
+      - name: Compile Windows installer
+        shell: pwsh
+        run: |
+          $script = (Resolve-Path 'syncagent/installer/SwimTab-Sync.iss').Path
+          $source = (Resolve-Path 'installer-input/SwimTab-Sync.exe').Path
+          $output = Join-Path $env:GITHUB_WORKSPACE 'installer-output'
+          & $env:INNO_COMPILER "/DAppVersion=$env:INSTALLER_VERSION" "/DSourceExe=$source" "/DOutputDir=$output" $script
+          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
+          if (!(Test-Path -LiteralPath (Join-Path $output 'SwimTab-Sync-Setup.exe'))) { throw 'Installer artifact missing' }
+      - name: Smoke test install, upgrade and uninstall in clean Windows account
+        shell: pwsh
+        run: |
+          $script = (Resolve-Path 'syncagent/installer/SwimTab-Sync.iss').Path
+          $source = (Resolve-Path 'installer-input/SwimTab-Sync.exe').Path
+          $setup = (Resolve-Path 'installer-output/SwimTab-Sync-Setup.exe').Path
+          $oldOutput = Join-Path $env:RUNNER_TEMP 'swimtab-previous-version'
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\SwimTab Sync'
+          $exe = Join-Path $installDir 'SwimTab-Sync.exe'
+          $pairingDir = Join-Path $env:LOCALAPPDATA 'SwimTab\LiveInfo'
+          $pairing = Join-Path $pairingDir 'pairing.bin'
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $startShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'SwimTab Sync.lnk'
+          $desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'SwimTab Sync.lnk'
+
+          function Installed-Entry {
+            Get-ItemProperty "$uninstallKey\*" -ErrorAction SilentlyContinue |
+              Where-Object { $_.DisplayName -eq 'SwimTab Sync' }
+          }
+          function Startup-Value {
+            (Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue).SwimTabLiveInfo
+          }
+          function Assert-Not-Running {
+            if (Get-Process -Name 'SwimTab-Sync' -ErrorAction SilentlyContinue) {
+              throw 'Silent setup must not launch the Sync agent'
+            }
+          }
+          function Invoke-Silent([string]$program, [string[]]$options) {
+            $process = Start-Process -FilePath $program -ArgumentList $options -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "$program exited with $($process.ExitCode)" }
+            Assert-Not-Running
+          }
+          function Assert-Shortcut([string]$path) {
+            if (!(Test-Path -LiteralPath $path)) { throw "Shortcut missing: $path" }
+            $shell = New-Object -ComObject WScript.Shell
+            if ($shell.CreateShortcut($path).TargetPath -ne $exe) { throw "Invalid shortcut target: $path" }
+          }
+          function Assert-Installed([string]$version, [bool]$startup) {
+            if (!(Test-Path -LiteralPath $exe)) { throw 'Installed executable missing' }
+            if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
+              throw 'Installed executable differs from the CI artifact'
+            }
+            $entries = @(Installed-Entry)
+            if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $version) {
+              throw "Expected one per-user uninstall entry for version $version"
+            }
+            Assert-Shortcut $startShortcut
+            $value = Startup-Value
+            if ($startup -and $value -ne ('"' + $exe + '" --no-open')) { throw 'Startup command is missing or incorrectly quoted' }
+            if (!$startup -and $value) { throw 'Unexpected startup command' }
+          }
+
+          # Only run against a fresh hosted CI account. Never start the installed
+          # program; the marker below is synthetic, not a usable pairing key.
+          if (Test-Path -LiteralPath $installDir) { throw 'Install directory already exists' }
+          if ((Test-Path -LiteralPath $pairing) -or (Startup-Value) -or @(Installed-Entry).Count -or
+              (Test-Path -LiteralPath $startShortcut) -or (Test-Path -LiteralPath $desktopShortcut)) {
+            throw 'Unexpected existing Sync installation or settings'
+          }
+          Assert-Not-Running
+
+          # Compile an older-version package from the same script and executable
+          # to exercise Inno's upgrade path without fetching a prior release.
+          & $env:INNO_COMPILER '/DAppVersion=0.2.4' "/DSourceExe=$source" "/DOutputDir=$oldOutput" $script
+          if ($LASTEXITCODE -ne 0) { throw 'Previous-version test installer compilation failed' }
+          $oldSetup = Join-Path $oldOutput 'SwimTab-Sync-Setup.exe'
+          $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+          Invoke-Silent $oldSetup ($silent + @('/TASKS=autostart,desktopicon'))
+          Assert-Installed '0.2.4' $true
+          Assert-Shortcut $desktopShortcut
+          New-Item -ItemType Directory -Path $pairingDir -Force | Out-Null
+          [IO.File]::WriteAllText($pairing, 'ci-pairing-marker-not-a-credential')
+          $markerHash = (Get-FileHash -LiteralPath $pairing).Hash
+          Invoke-Silent $setup $silent
+          Assert-Installed $env:INSTALLER_VERSION $true
+          if ((Get-FileHash -LiteralPath $pairing).Hash -ne $markerHash) { throw 'Upgrade changed pairing data' }
+          Invoke-Silent $setup ($silent + @('/TASKS=desktopicon'))
+          Assert-Installed $env:INSTALLER_VERSION $false
+          Assert-Shortcut $desktopShortcut
+          Invoke-Silent $setup $silent
+          Assert-Installed $env:INSTALLER_VERSION $false
+          Invoke-Silent $setup ($silent + @('/TASKS=autostart,desktopicon'))
+          Assert-Installed $env:INSTALLER_VERSION $true
+          if ((Get-FileHash -LiteralPath $pairing).Hash -ne $markerHash) { throw 'Reinstallation changed pairing data' }
+
+          $uninstallers = @(Get-ChildItem -LiteralPath $installDir -Filter 'unins*.exe')
+          if ($uninstallers.Count -ne 1) { throw 'Expected exactly one uninstaller after upgrade' }
+          Invoke-Silent $uninstallers[0].FullName @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+          if (Test-Path -LiteralPath $exe) { throw 'Executable remained after uninstall' }
+          if ((Startup-Value) -or @(Installed-Entry).Count) { throw 'Uninstall left startup or installed-app registration' }
+          if ((Test-Path -LiteralPath $startShortcut) -or (Test-Path -LiteralPath $desktopShortcut)) {
+            throw 'Uninstall left a shortcut'
+          }
+          if ((Get-FileHash -LiteralPath $pairing).Hash -ne $markerHash) { throw 'Uninstall changed pairing data' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwimTab-Sync-Setup-windows-amd64
+          path: installer-output/SwimTab-Sync-Setup.exe
+          if-no-files-found: error

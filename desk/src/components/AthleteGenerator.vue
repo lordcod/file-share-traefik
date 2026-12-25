@@ -83,7 +83,7 @@ function stopWatching(message = ''): void {
 
 const validPreview = computed(() => Boolean(summary.value && reviewId.value))
 const pageUrl = computed(() => 'https://swimtab.ru/' + props.publication.id.split('/').map(encodeURIComponent).join('/') + '/athletes.html')
-const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.4/SwimTab-Sync.exe'
+const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.5/SwimTab-Sync-Setup.exe'
 const agentUrl = 'http://127.0.0.1:18765/'
 
 function reset(): void {
@@ -544,13 +544,13 @@ async function pollFile(): Promise<void> {
     <template v-else>
       <section class="maker-step" aria-labelledby="maker-agent-heading">
         <h4 id="maker-agent-heading">Подключить SwimTab Sync</h4>
-        <p class="maker-muted maker-compact">На компьютере с Meet Manager запустите Live Info и SwimTab Sync. Откройте локальную страницу в браузере: выбранное соревнование будет передано автоматически. Проверьте его и запустите синхронизацию.</p>
+        <p class="maker-muted maker-compact">Запустите Live Info и SwimTab Sync на компьютере с Meet Manager. Откройте страницу агента в браузере, проверьте соревнование и запустите синхронизацию.</p>
         <button type="button" class="primary-button maker-publish maker-primary-link" :disabled="controlsBusy || demo" @click="openAgent">{{ liveBusy ? 'Подготавливаем…' : 'Открыть SwimTab Sync' }} <IconArrowUpRight :size="15" /></button>
         <p class="maker-hint">Действующее подключение будет заменено только после подтверждения в программе.</p>
         <p v-if="connectError" class="maker-error" role="alert">{{ connectError }}</p>
         <div v-if="!demo" class="maker-agent-links maker-secondary-link">
-          <p class="maker-muted maker-compact">Если локальная страница не открывается, скачайте и запустите программу, затем повторите попытку.</p>
-          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.4 для Windows <IconArrowUpRight :size="14" /></a>
+          <p class="maker-muted maker-compact">Если программа ещё не установлена, скачайте установщик для Windows.</p>
+          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.5 для Windows <IconArrowUpRight :size="14" /></a>
         </div>
       </section>
 
