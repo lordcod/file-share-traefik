@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { IconArrowUpRight, IconCircleCheck, IconFileUpload, IconInfoCircle } from '@tabler/icons-vue'
 import { api, errorText } from '../api'
 import type { Competition } from '../catalog'
@@ -13,17 +13,19 @@ type Summary = {
   races: number
   events: number
   results: number
+  result_records: number
+  relay_starts: number
   heat_times: number
   warnings: string[]
 }
-type Preview = { summary: Summary; publication_name: string; source_sha256: string }
+type Preview = { summary: Summary; publication_name: string; review_id: string }
 type Published = { published: boolean; url: string; summary: Summary }
 type Status = { published: boolean; url: string }
 
 const fileInput = ref<HTMLInputElement | null>(null)
 const chosenFile = ref<File | null>(null)
-const fileEncoded = ref('')
-const sourceHash = ref('')
+const reviewId = ref('')
+const publicationName = ref('')
 const summary = ref<Summary | null>(null)
 const busy = ref(false)
 const fileError = ref('')
@@ -32,15 +34,36 @@ const saved = ref(false)
 const existing = ref(false)
 const loadingStatus = ref(false)
 let generation = 0
+type FilePicker = (options: { multiple: boolean; types: { description: string; accept: Record<string, string[]> }[] }) => Promise<FileSystemFileHandle[]>
+const filePicker = (window as Window & { showOpenFilePicker?: FilePicker }).showOpenFilePicker
+const fileHandle = shallowRef<FileSystemFileHandle | null>(null)
+const watchingFile = ref(false)
+const watchMessage = ref('')
+let watchTimer: ReturnType<typeof setInterval> | undefined
+let publishedSignature = ''
+let observedSignature = ''
+let polling = false
+const signature = (file: File) => `${file.size}:${file.lastModified}`
 
-const validPreview = computed(() => Boolean(summary.value && sourceHash.value && fileEncoded.value))
+function stopWatching(message = ''): void {
+  if (watchTimer !== undefined) clearInterval(watchTimer)
+  watchTimer = undefined
+  watchingFile.value = false
+  observedSignature = ''
+  watchMessage.value = message
+}
+
+const validPreview = computed(() => Boolean(summary.value && reviewId.value))
 const pageUrl = computed(() => 'https://swimtab.ru/' + props.publication.id.split('/').map(encodeURIComponent).join('/') + '/athletes.html')
 
 function reset(): void {
   generation++
+  stopWatching()
+  fileHandle.value = null
+  publishedSignature = ''
   chosenFile.value = null
-  fileEncoded.value = ''
-  sourceHash.value = ''
+  reviewId.value = ''
+  publicationName.value = ''
   summary.value = null
   fileError.value = ''
   apiError.value = ''
@@ -66,6 +89,7 @@ async function loadStatus(): Promise<void> {
 
 watch(() => props.publication.id, () => { reset(); void loadStatus() })
 onMounted(() => { void loadStatus() })
+onUnmounted(() => { generation++; stopWatching() })
 
 function readAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -83,10 +107,31 @@ function readAsBase64(file: File): Promise<string> {
 async function selectFile(event: Event): Promise<void> {
   const target = event.target as HTMLInputElement
   const file = target.files?.[0] ?? null
+  target.value = ''
+  await checkFile(file)
+}
+
+async function selectWatchedFile(): Promise<void> {
+  if (!filePicker || busy.value || props.demo) return
+  try {
+    const [handle] = await filePicker.call(window, {
+      multiple: false,
+      types: [{ description: 'LENEX', accept: { 'application/xml': ['.lef', '.lxf', '.xml'] } }],
+    })
+    if (handle) await checkFile(await handle.getFile(), handle)
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'AbortError')) fileError.value = errorText(error)
+  }
+}
+
+async function checkFile(file: File | null, handle: FileSystemFileHandle | null = null): Promise<void> {
+  stopWatching()
+  fileHandle.value = handle
+  publishedSignature = ''
   const sequence = ++generation
   chosenFile.value = file
-  fileEncoded.value = ''
-  sourceHash.value = ''
+  reviewId.value = ''
+  publicationName.value = ''
   summary.value = null
   apiError.value = ''
   fileError.value = ''
@@ -113,8 +158,8 @@ async function selectFile(event: Event): Promise<void> {
       publication_id: publicationId, filename: file.name, content_base64: encoded,
     })
     if (generation !== sequence || props.publication.id !== publicationId) return
-    fileEncoded.value = encoded
-    sourceHash.value = result.source_sha256
+    reviewId.value = result.review_id
+    publicationName.value = result.publication_name
     summary.value = result.summary
   } catch (error) {
     if (generation === sequence) fileError.value = errorText(error)
@@ -132,15 +177,75 @@ async function publish(): Promise<void> {
   saved.value = false
   try {
     const response = await api<Published>('/athletes/publish', 'POST', {
-      publication_id: publicationId, filename: chosenFile.value.name,
-      content_base64: fileEncoded.value, source_sha256: sourceHash.value,
+      publication_id: publicationId, review_id: reviewId.value,
     })
     if (sequence !== generation || props.publication.id !== publicationId) return
     existing.value = response.published
     saved.value = true
+    publishedSignature = signature(chosenFile.value)
   } catch (error) {
     if (sequence === generation) apiError.value = errorText(error)
   } finally {
+    if (sequence === generation) busy.value = false
+  }
+}
+
+function toggleWatching(): void {
+  if (watchingFile.value) {
+    stopWatching('Автообновление остановлено.')
+    return
+  }
+  if (!fileHandle.value || !saved.value || !publishedSignature || busy.value) return
+  watchingFile.value = true
+  watchMessage.value = 'Следим за файлом, пока открыта карточка соревнования.'
+  watchTimer = setInterval(() => { void pollFile() }, 10000)
+}
+
+async function pollFile(): Promise<void> {
+  const handle = fileHandle.value
+  if (!watchingFile.value || !handle || busy.value || polling) return
+  const sequence = generation
+  const publicationId = props.publication.id
+  const current = () => sequence === generation && props.publication.id === publicationId
+    && fileHandle.value === handle && watchingFile.value
+  polling = true
+  try {
+    const file = await handle.getFile()
+    if (!current()) return
+    const nextSignature = signature(file)
+    if (nextSignature === publishedSignature) { observedSignature = ''; return }
+    // Let an export settle across two polls before ingesting it.
+    if (nextSignature !== observedSignature) { observedSignature = nextSignature; return }
+    if (!file.size || file.size > 15 * 1024 * 1024) throw new Error('Недопустимый размер обновлённого файла.')
+    busy.value = true
+    const encoded = await readAsBase64(file)
+    if (!current()) return
+    const result = await api<Preview>('/athletes/check', 'POST', {
+      publication_id: publicationId, filename: file.name, content_base64: encoded,
+    })
+    if (!current()) return
+    const normalized = (name: string) => name.trim().replace(/\s+/g, ' ').toLocaleLowerCase('ru')
+    if (!summary.value || normalized(result.summary.name) !== normalized(summary.value.name)) {
+      throw new Error('Название соревнования в файле изменилось. Нужна ручная проверка.')
+    }
+    if (signature(await handle.getFile()) !== nextSignature || !current()) return
+    const published = await api<Published>('/athletes/publish', 'POST', {
+      publication_id: publicationId, review_id: result.review_id,
+    })
+    if (!current()) return
+    chosenFile.value = file
+    summary.value = published.summary
+    reviewId.value = result.review_id
+    publicationName.value = result.publication_name
+    existing.value = published.published
+    saved.value = published.published
+    publishedSignature = nextSignature
+    observedSignature = ''
+    watchMessage.value = 'Страница автоматически обновлена. Продолжаем следить за файлом.'
+  } catch (error) {
+    if (current()) stopWatching('Автообновление остановлено: ' + errorText(error))
+  } finally {
+    polling = false
     if (sequence === generation) busy.value = false
   }
 }
@@ -163,6 +268,7 @@ async function publish(): Promise<void> {
         <input id="athletes-lenex-file" ref="fileInput" type="file" accept=".lef,.lxf,.xml" :disabled="busy" :aria-describedby="fileError ? 'maker-file-error' : 'maker-file-helper'" @change="selectFile" />
       </label>
       <small id="maker-file-helper" class="maker-hint">.lef, .lxf, .xml · до 15 МБ</small>
+      <button v-if="filePicker && !demo" type="button" class="maker-watch-button" :disabled="busy" @click="selectWatchedFile">Выбрать файл для автообновления</button>
       <p v-if="busy && !summary" class="maker-muted" role="status">Читаем и проверяем файл…</p>
       <p v-if="fileError" id="maker-file-error" class="maker-error" role="alert">{{ fileError }}</p>
     </section>
@@ -172,8 +278,9 @@ async function publish(): Promise<void> {
       <p v-if="!summary" class="maker-empty">Выберите LENEX, чтобы проверить состав участников и программу.</p>
       <template v-else>
         <p class="maker-meet">{{ summary.name }}<small>{{ summary.dates }} · {{ summary.city }}</small></p>
+        <p v-if="publicationName && publicationName.trim() !== summary.name.trim()" class="maker-hint">Выбранная публикация: {{ publicationName }}. Сверьте название соревнования перед публикацией.</p>
         <div class="maker-stats"><div><strong>{{ summary.athletes }}</strong><span>спортсменов</span></div><div><strong>{{ summary.races }}</strong><span>стартов</span></div><div><strong>{{ summary.events }}</strong><span>дистанций</span></div></div>
-        <p class="maker-results">{{ summary.results }} результатов и статусов · {{ summary.heat_times }} стартов с точным временем заплыва</p>
+        <p class="maker-results">{{ summary.result_records }} записей результатов · {{ summary.heat_times }} стартов с точным временем заплыва<span v-if="summary.relay_starts"> · {{ summary.relay_starts }} эстафет</span></p>
         <ul v-if="summary.warnings.length" class="maker-warnings"><li v-for="warning in summary.warnings" :key="warning"><IconInfoCircle :size="15" aria-hidden="true" /> {{ warning }}</li></ul>
       </template>
     </section>
@@ -184,6 +291,8 @@ async function publish(): Promise<void> {
       <button type="button" class="primary-button maker-publish" :disabled="!validPreview || busy" @click="publish">{{ busy && summary ? 'Публикуем…' : existing ? 'Обновить страницу' : 'Опубликовать страницу' }}</button>
       <p v-if="apiError" class="maker-error" role="alert">{{ apiError }}</p>
       <div v-if="saved" class="maker-success" role="status"><IconCircleCheck :size="17" aria-hidden="true" /> <div><strong>Страница опубликована</strong><a :href="pageUrl" target="_blank" rel="noopener noreferrer">Открыть «Мой старт» <IconArrowUpRight :size="14" /></a></div></div>
+      <button v-if="fileHandle && saved" type="button" class="maker-watch-button" :disabled="busy" @click="toggleWatching">{{ watchingFile ? 'Остановить автообновление' : 'Включить автообновление' }}</button>
+      <p v-if="watchMessage" class="maker-muted" role="status">{{ watchMessage }}</p>
     </section>
   </div>
 </template>
@@ -225,6 +334,8 @@ async function publish(): Promise<void> {
 .maker-address span{font-weight:700;letter-spacing:.05em;color:#6b889c;font-size:10px;display:block;margin-bottom:9px}
 .maker-address code{display:block;padding:11px;background:#f5f8fa;border:1px solid #e1e9ee;color:#4e6d80;border-radius:6px;font:11px/1.5 var(--mono);overflow-wrap:anywhere}
 .maker-publish{margin-top:12px;width:100%;min-height:44px}
+.maker-watch-button{display:block;margin-top:8px;padding:4px 0;border:0;background:none;color:var(--accent);font:inherit;font-size:12px;text-align:left;cursor:pointer;text-decoration:underline}
+.maker-watch-button:disabled{opacity:.55;cursor:default}
 .maker-success{display:flex;align-items:flex-start;gap:8px;margin-top:13px;padding:12px;background:#f0faf4;border:1px solid #cce4d6;color:#296850;border-radius:6px;font-size:12px}
 .maker-success>div{display:grid;gap:7px}
 @media(max-width:500px){.athlete-maker{padding:18px 17px 22px}}

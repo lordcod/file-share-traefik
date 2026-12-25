@@ -3,17 +3,16 @@
 import base64
 import binascii
 import hashlib
+from collections import defaultdict
 from io import BytesIO
 import re
 from zipfile import BadZipFile, ZipFile
-import xml.etree.ElementTree as ET
-
-from lenexpy.decoder.lef_decoder import decode_lef_bytes
+from .lenex_compat import decode_competition
+from .model import (Athlete, Club, CompetitionSnapshot, Event, Heat, Meet, Place,
+                    Session, Start, MAX_ATHLETES, MAX_RACES)
 
 MAX_SOURCE_BYTES = 15 * 1024 * 1024
 MAX_XML_BYTES = 24 * 1024 * 1024
-MAX_ATHLETES = 10000
-MAX_RACES = 80000
 _MONTHS = ('', 'января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля',
            'августа', 'сентября', 'октября', 'ноября', 'декабря')
 _DAYS = ('понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье')
@@ -33,21 +32,22 @@ def _day(date):
 
 
 def _clock(time):
-    return time.strftime('%H:%M') if time else None
+    return time.strftime('%H:%M:%S' if time.second else '%H:%M') if time else None
 
 
 def _result_time(swimtime):
     if swimtime is None or getattr(swimtime, 'attrib', None):
         return None
-    seconds = swimtime.as_duration()
-    if seconds <= 0:
+    centiseconds = round(swimtime.as_duration() * 100)
+    if centiseconds <= 0:
         return None
-    minutes = int(seconds // 60)
-    hours = int(minutes // 60)
-    second_part = f'{seconds % 60:05.2f}'
+    minutes, remainder = divmod(centiseconds, 6000)
+    hours, minute = divmod(minutes, 60)
+    second, fraction = divmod(remainder, 100)
+    second_part = f'{second:02d}.{fraction:02d}'
     if hours:
-        return f'{hours}:{minutes % 60:02d}:{second_part}'
-    return f'{minutes}:{second_part}' if minutes else f'{seconds:0.2f}'
+        return f'{hours}:{minute:02d}:{second_part}'
+    return f'{minutes}:{second_part}' if minutes else f'{second}.{fraction:02d}'
 
 
 def _event_name(event):
@@ -58,25 +58,47 @@ def _event_name(event):
     return f'{relay}{style.distance} м {title}'
 
 
-def _start_record(event_id, event_details, entry, result, rankings, team=None):
-    session, event, heats = event_details
+def _start_record(event_id, event_heats, entry, result, rankings, athlete_ids, team=None, relay=False):
     heat_id = result.heatid if result is not None and result.heatid is not None else (
         entry.heatid if entry is not None else None)
-    heat = heats.get(heat_id)
-    clock = _clock((heat.daytime if heat else None) or event.daytime or session.daytime)
-    time_type = ('heat' if heat and heat.daytime else 'event' if event.daytime
-                 else 'session' if session.daytime else 'unknown')
-    status = _value(result.status) if result is not None and result.status else ''
+    heat = event_heats.get(heat_id)
+    status = _value(result.status if result is not None else entry.status if entry is not None else None)
     lane = result.lane if result is not None and result.lane is not None else (
         entry.lane if entry is not None else None)
-    finish = (_result_time(result.swimtime) if result is not None
-              and status not in {'DNS', 'DNF', 'DSQ', 'SICK', 'WDR'} else None)
-    return {'date': session.date.date().isoformat(), 'day': _day(session.date.date()),
-            'num': event.number, 'name': _event_name(event), 'time': clock,
-            'timeType': time_type, 'heat': heat.number if heat else None,
-            'lane': lane, 'result': finish, 'status': status or None,
-            'place': rankings.get((event_id, result.resultid)) if result else None,
-            'team': team}
+    measured = _result_time(result.swimtime) if result is not None else None
+    finish = measured if status not in {'DNS', 'DNF', 'DSQ', 'SICK', 'WDR'} else None
+    return Start(eventId=str(event_id), heatId=heat.id if heat else None,
+                 athleteIds=tuple(athlete_ids), lane=lane if lane is not None and lane >= 0 else None,
+                 result=finish, recordedTime=measured if finish is None else None, status=status or None,
+                 places=tuple(rankings.get((event_id, result.resultid), ())) if result else (),
+                 resultId=str(result.resultid) if result else None, team=team, relay=relay)
+
+
+def _paired_records(person):
+    """Keep every result; combine only unambiguous entry/result pairs."""
+    entries, results = defaultdict(list), defaultdict(list)
+    for entry in person.entries:
+        entries[entry.eventid].append(entry)
+    for result in person.results:
+        results[result.eventid].append(result)
+    for eventid in dict.fromkeys([*entries, *results]):
+        pending = list(entries[eventid])
+        completed = results[eventid]
+        for result in completed:
+            matches = [entry for entry in pending
+                       if result.heatid is not None and result.lane is not None
+                       and entry.heatid == result.heatid and entry.lane == result.lane]
+            if len(matches) == 1:
+                entry = matches[0]
+            elif len(pending) == 1 and len(completed) == 1:
+                entry = pending[0]
+            else:
+                entry = None
+            if entry is not None:
+                pending.remove(entry)
+            yield eventid, entry, result
+        for entry in pending:
+            yield eventid, entry, None
 
 
 def _xml_bytes(content, filename):
@@ -103,144 +125,104 @@ def _xml_bytes(content, filename):
     if not xml or len(xml) > MAX_XML_BYTES:
         raise ValueError('Файл LENEX пуст или слишком большой.')
     # XML entities and DTDs are never required for a meet export.
-    if re.search(rb'<!\s*(?:DOCTYPE|ENTITY)\b', xml, re.IGNORECASE):
+    if b'\x00' in xml or re.search(rb'<!\s*(?:DOCTYPE|ENTITY)\b', xml, re.IGNORECASE):
         raise ValueError('LENEX с DTD и XML-сущностями не поддерживается.')
     return xml
 
 
 def parse_lenex(content, filename):
-    """Return public dataset and verifiable summary using LenexPy models."""
+    """Ingest LENEX once and return a validated source-neutral snapshot."""
     xml = _xml_bytes(content, filename)
     try:
-        data = decode_lef_bytes(xml)
-        # LenexPy consumes XML children in field declaration order and can
-        # silently miss CLUBS or HEATS when their order differs across exports.
-        has_missed_clubs = data.meet and not data.meet.clubs and b'<CLUBS' in xml.upper()
-        has_missed_heats = data.meet and b'<HEATS' in xml.upper() and any(
-            not event.heats for session in data.meet.sessions for event in session.events)
-        if has_missed_clubs or has_missed_heats:
-            tree = ET.fromstring(xml)
-            for meet_element in tree.findall('.//MEETS/MEET'):
-                clubs_element = meet_element.find('CLUBS')
-                if clubs_element is not None:
-                    meet_element.remove(clubs_element)
-                    meet_element.insert(0, clubs_element)
-            for event_element in tree.findall('.//EVENTS/EVENT'):
-                heats_element = event_element.find('HEATS')
-                swimstyle_element = event_element.find('SWIMSTYLE')
-                if heats_element is not None and swimstyle_element is not None:
-                    event_element.remove(heats_element)
-                    event_element.insert(list(event_element).index(swimstyle_element), heats_element)
-            data = decode_lef_bytes(ET.tostring(tree, encoding='utf-8'))
+        data = decode_competition(xml)
     except Exception as exc:
         raise ValueError('Не удалось разобрать LENEX. Проверьте экспорт из Meet Manager.') from exc
     meet = data.meet
     if meet is None or not meet.sessions:
         raise ValueError('В LENEX нет соревнования с сессиями и дистанциями.')
 
-    events = {}
-    rankings = {}
-    program = []
+    events = []
+    event_heats = {}
+    rankings = defaultdict(list)
+    heats = []
+    session_models = []
     sessions = sorted(meet.sessions, key=lambda s: (s.date, s.number))
-    for session in sessions:
-        rows = []
+    for i, session in enumerate(sessions):
         session_date = session.date.date()
+        session_id = f's-{i}'
+        session_models.append(Session(id=session_id, date=session_date, day=_day(session_date),
+                                      num=session.number, time=_clock(session.daytime)))
         for event in sorted(session.events, key=lambda e: (e.number, e.eventid)):
-            if event.eventid in events:
+            if event.eventid in event_heats:
                 raise ValueError('В LENEX повторяется идентификатор дистанции. Проверьте файл.')
-            heats = {h.heatid: h for h in event.heats}
-            events[event.eventid] = (session, event, heats)
+            event_id = str(event.eventid)
+            events.append(Event(id=event_id, sessionId=session_id, num=event.number,
+                                name=_event_name(event), gender=_GENDERS.get(_value(event.gender), 'Участники'),
+                                time=_clock(event.daytime), round=_value(event.round) or None))
+            models = [Heat(id=f'{event_id}:{h.heatid}', eventId=event_id,
+                           num=h.number, time=_clock(h.daytime)) for h in event.heats]
+            heats.extend(models)
+            event_heats[event.eventid] = {h.heatid: model for h, model in zip(event.heats, models)}
             for group in event.agegroups:
                 for ranking in group.rankings:
-                    rankings[(event.eventid, ranking.result_id)] = ranking.place
-            clock = _clock(event.daytime or session.daytime) or '—:—'
-            rows.append([clock, event.number, _event_name(event),
-                         _GENDERS.get(_value(event.gender), 'Участники')])
-        if rows:
-            program.append({'day': _day(session_date), 'rows': rows})
+                    rankings[(event.eventid, ranking.result_id)].append(
+                        Place(place=ranking.place, category=group.name or None))
     if not events:
         raise ValueError('В LENEX отсутствуют дистанции соревнования.')
 
-    athletes = []
-    missing_heat = missing_lane = missing_time = ready_times = 0
-    total_results = total_races = 0
-
-    def add_start(athlete, race):
-        nonlocal missing_heat, missing_lane, missing_time, ready_times, total_results, total_races
-        athlete['races'].append(race)
-        total_races += 1
-        if total_races > MAX_RACES:
-            raise ValueError('LENEX содержит слишком много стартов.')
-        missing_heat += int(not race['heat'])
-        missing_lane += int(not race['lane'])
-        missing_time += int(not race['time'])
-        ready_times += int(race['timeType'] == 'heat')
-        total_results += int(bool(race['result'] or race['status']))
-
-    for club in meet.clubs:
-        club_athletes = {}
+    athletes, clubs, starts = [], [], []
+    athlete_ids = {}
+    for i, club in enumerate(meet.clubs):
+        club_id = f'c-{i}'
+        clubs.append(Club(id=club_id, name=club.name))
         for person in club.athletes:
             if len(athletes) >= MAX_ATHLETES:
                 raise ValueError('LENEX содержит слишком много спортсменов.')
-            identity = f'{club.name}|{person.athleteid}|{person.firstname}|{person.lastname}|{person.birthdate}'
+            if person.athleteid in athlete_ids:
+                raise ValueError('В LENEX повторяется идентификатор спортсмена.')
+            # Meet-scoped source ID, independent of club/name corrections.
+            identity = f'lenex|{person.athleteid}'
             athlete_id = 'a-' + hashlib.sha256(identity.encode('utf-8')).hexdigest()[:18]
-            athlete = {'id': athlete_id, 'last': person.lastname.strip(),
-                       'first': person.firstname.strip(), 'year': person.birthdate.year,
-                       'club': club.name, 'races': []}
-            result_by_event = {r.eventid: r for r in person.results}
-            entry_by_event = {entry.eventid: entry for entry in person.entries}
-            for eventid in list(dict.fromkeys([*entry_by_event, *result_by_event])):
-                if eventid not in events:
-                    continue
-                entry = entry_by_event.get(eventid)
-                result = result_by_event.get(eventid)
-                add_start(athlete, _start_record(eventid, events[eventid], entry, result, rankings))
-            athletes.append(athlete)
-            club_athletes[person.athleteid] = athlete
+            athletes.append(Athlete(id=athlete_id, clubId=club_id, last=person.lastname.strip(),
+                                    first=person.firstname.strip(),
+                                    year=person.birthdate.year if person.birthdate else None))
+            athlete_ids[person.athleteid] = athlete_id
+            for eventid, entry, result in _paired_records(person):
+                if eventid not in event_heats:
+                    raise ValueError('Старт относится к отсутствующей дистанции LENEX.')
+                starts.append(_start_record(eventid, event_heats[eventid], entry, result,
+                                            rankings, [athlete_id]))
+                if len(starts) > MAX_RACES:
+                    raise ValueError('LENEX содержит слишком много стартов.')
 
-        # Team relays are represented independently from ATHLETE/ENTRIES in
-        # LENEX. Only athletes explicitly named in RELAYPOSITIONS get a start.
+    # Resolve relay rosters against the entire meet, including mixed clubs.
+    for club in meet.clubs:
         for relay in club.relays:
-            relay_results = {result.eventid: result for result in relay.results}
-            entries = {entry.eventid: entry for entry in relay.entries}
-            label = relay.name or (f'{club.name} · № {relay.number}' if relay.number else club.name)
-            for eventid in dict.fromkeys([*entries, *relay_results]):
-                if eventid not in events:
-                    continue
-                entry = entries.get(eventid)
-                result = relay_results.get(eventid)
-                positions = (entry.relay_positions if entry and entry.relay_positions else
-                             result.relay_positions if result else [])
-                for position in positions:
-                    if position.athleteid is None:
-                        continue
-                    athlete = club_athletes.get(position.athleteid)
-                    if athlete is None:
-                        continue
-                    add_start(athlete, _start_record(eventid, events[eventid], entry, result,
-                                                     rankings, team=label))
+            label = relay.name or (f'{club.name} · № {relay.number}' if relay.number else club.name) or None
+            for eventid, entry, result in _paired_records(relay):
+                if eventid not in event_heats:
+                    raise ValueError('Эстафета относится к отсутствующей дистанции LENEX.')
+                positions = (result.relay_positions if result and result.relay_positions else
+                             entry.relay_positions if entry else [])
+                roster = list(dict.fromkeys(athlete_ids[p.athleteid] for p in positions
+                                           if p.athleteid in athlete_ids))
+                starts.append(_start_record(eventid, event_heats[eventid], entry, result,
+                                            rankings, roster, team=label, relay=True))
+                if len(starts) > MAX_RACES:
+                    raise ValueError('LENEX содержит слишком много стартов.')
     if not athletes:
         raise ValueError('В LENEX не найдено спортсменов.')
-    for athlete in athletes:
-        athlete['races'].sort(key=lambda race: (race['date'], race['num'], race['heat'] or 0))
     dates = sorted({s.date.date() for s in sessions})
     date_range = dates[0].strftime('%d.%m.%Y') if len(dates) == 1 else (
         dates[0].strftime('%d.%m') + '–' + dates[-1].strftime('%d.%m.%Y'))
     course = _value(meet.course)
     pool = '25 метров' if course == 'SCM' else '50 метров' if course == 'LCM' else 'Не указан'
-    dataset = {'meet': {'name': meet.name, 'date': date_range, 'city': meet.city,
-                        'pool': pool, 'athletes': athletes}, 'program': program}
-    warnings = []
-    if missing_heat:
-        warnings.append(f'Нет распределения по заплывам: {missing_heat}')
-    if missing_lane:
-        warnings.append(f'Не указаны дорожки: {missing_lane}')
-    if missing_time:
-        warnings.append(f'Время не указано: {missing_time}')
-    return dataset, {'name': meet.name, 'city': meet.city, 'dates': date_range,
-                     'athletes': len(athletes), 'races': total_races,
-                     'events': len(events), 'results': total_results,
-                     'heat_times': ready_times, 'warnings': warnings}
+    snapshot = CompetitionSnapshot(
+        meet=Meet(name=meet.name, city=meet.city or '', date=date_range, pool=pool),
+        clubs=clubs, athletes=athletes, sessions=session_models, events=events,
+        heats=heats, starts=starts,
+    )
+    return snapshot, snapshot.summary()
 
 
 def decode_request(filename, base64_content):

@@ -6,6 +6,7 @@ from importlib.resources import files
 from urllib.parse import quote
 
 from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
+from .model import CompetitionSnapshot
 
 _PACKAGE = 'backend.athlete_pages'
 _JINJA = Environment(
@@ -14,6 +15,7 @@ _JINJA = Environment(
     undefined=StrictUndefined,
     auto_reload=False,
 )
+_JINJA.policies['json.dumps_kwargs'] = {'ensure_ascii': False, 'separators': (',', ':')}
 
 
 @lru_cache(maxsize=1)
@@ -26,7 +28,7 @@ def _assets():
     return css, script, logo_uri
 
 
-def build_html(dataset, publication_id):
+def build_html(snapshot: CompetitionSnapshot, publication_id):
     """Render a complete HTML document; no demo assets or text replacement.
 
     Jinja autoescapes metadata and ``tojson`` safely serializes athlete content.
@@ -38,8 +40,9 @@ def build_html(dataset, publication_id):
     source_url = ('https://swimtab.ru/' + '/'.join(quote(part, safe='') for part in parts)
                   + '/index.html')
     css, script, logo_src = _assets()
+    dataset = snapshot.model_dump(mode='json')
     html = _JINJA.get_template('athletes.html.j2').render(
-        meet=dataset['meet'], program=dataset['program'], dataset=dataset,
+        meet=dataset['meet'], athlete_count=len(snapshot.athletes), dataset=dataset,
         source_url=source_url, logo_src=logo_src, styles=css, script=script,
     )
     return html.encode('utf-8')

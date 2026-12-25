@@ -24,6 +24,7 @@ from backend.db import allocate_id, database_path, sync_root_account, closing_db
 from backend.models import MAX_ID, AccessCheck, Login, PasswordReset, RuleCreate, RulePatch, UserCreate, UserPatch
 from backend.errors import PolicyValidationError, policy_response, response_error, validation_response
 from backend.athlete_pages import build_html, decode_request, parse_lenex, publication_location, write_page
+from backend.athlete_pages.reviews import ReviewStore
 from shared.acl import PASSWORD_HASHER, audit, check_access, normalize_path, utc_now, validate_rule, verify_password
 
 SESSION_SECONDS = 12 * 60 * 60
@@ -56,7 +57,7 @@ class LimitedRequestBody:
             await self.app(scope, receive, send)
             return
         limit = MAX_ATHLETES_BODY_BYTES if scope.get('path') in {
-            '/api/athletes/check', '/api/athletes/publish'} else MAX_BODY_BYTES
+            '/api/athletes/check'} else MAX_BODY_BYTES
         chunks = []
         size = 0
         while True:
@@ -90,8 +91,9 @@ class AthletesFile(BaseModel):
     content_base64: str
 
 
-class AthletesPublish(AthletesFile):
-    source_sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
+class AthletesPublish(BaseModel):
+    publication_id: str = Field(max_length=512)
+    review_id: str = Field(pattern=r'^[A-Za-z0-9_-]{32}$')
 
 
 def digest(value):
@@ -213,6 +215,8 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
     origin = origin or os.getenv("PANEL_ORIGIN", "https://panel.swimtab.ru")
     trust_proxy = os.getenv("PANEL_TRUST_PROXY", "0") == "1" if trust_proxy is None else trust_proxy
     password_slots = BoundedSemaphore(2)
+    athlete_parse_slots = BoundedSemaphore(2)
+    athlete_reviews = ReviewStore()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -254,7 +258,7 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             except ValueError:
                 return response_error(400, "Invalid content length")
             limit = MAX_ATHLETES_BODY_BYTES if request.url.path in {
-                '/api/athletes/check', '/api/athletes/publish'} else MAX_BODY_BYTES
+                '/api/athletes/check'} else MAX_BODY_BYTES
             if content_length > limit or content_length < 0:
                 return response_error(413, "Request too large")
         response = await call_next(request)
@@ -363,26 +367,38 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
                 'url': '/' + '/'.join(quote(
                     part, safe='') for part in publication_id.split('/')) + '/athletes.html'}
 
+    def validate_athlete_target(snapshot, publication):
+        dates = {session.date.isoformat() for session in snapshot.sessions}
+        known_dates = set(publication.get('sessionDates', []))
+        if known_dates and dates.isdisjoint(known_dates):
+            error(422, 'Даты LENEX не совпадают с датами выбранного соревнования.')
+        if not any(date.startswith(str(publication['year']) + '-') for date in dates):
+            error(422, 'Год LENEX не совпадает с годом выбранной публикации.')
+
     @app.post('/api/athletes/check')
     def athletes_check(payload: AthletesFile, user=Depends(admin)):
         publication = selected_publication(payload.publication_id)
         try:
             content = decode_request(payload.filename, payload.content_base64)
-            _, summary = parse_lenex(content, payload.filename)
+            with athlete_parse_slots:
+                snapshot, summary = parse_lenex(content, payload.filename)
+                validate_athlete_target(snapshot, publication)
+                review_id = athlete_reviews.save(user['token_hash'], payload.publication_id, snapshot)
         except ValueError as exc:
             error(422, str(exc))
         return {'summary': summary, 'publication_name': publication['title'],
-                'source_sha256': hashlib.sha256(content).hexdigest()}
+                'source_sha256': hashlib.sha256(content).hexdigest(), 'review_id': review_id}
 
     @app.post('/api/athletes/publish')
     def athletes_publish(payload: AthletesPublish, request: Request, user=Depends(admin), conn=Depends(connection)):
-        selected_publication(payload.publication_id)
+        publication = selected_publication(payload.publication_id)
         try:
-            content = decode_request(payload.filename, payload.content_base64)
-            if not hmac.compare_digest(hashlib.sha256(content).hexdigest(), payload.source_sha256):
-                error(409, 'Файл LENEX изменился после проверки. Выполните проверку заново.')
-            dataset, summary = parse_lenex(content, payload.filename)
-            page = build_html(dataset, payload.publication_id)
+            snapshot = athlete_reviews.get(payload.review_id, user['token_hash'], payload.publication_id)
+            if snapshot is None:
+                error(409, 'Проверка устарела. Выберите файл и проверьте его заново.')
+            validate_athlete_target(snapshot, publication)
+            summary = snapshot.summary()
+            page = build_html(snapshot, payload.publication_id)
             path = write_page(public_root, payload.publication_id, page)
         except ValueError as exc:
             error(422, str(exc))

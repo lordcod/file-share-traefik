@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from backend.app import create_app
 from backend.athlete_pages import build_html, parse_lenex, publication_location, write_page
+from backend.athlete_pages.model import CompetitionSnapshot
+from backend.athlete_pages.reviews import ReviewStore
 
 
 SAMPLE = (Path(__file__).parent / 'fixtures' / 'meet.lef').read_bytes()
@@ -64,10 +66,12 @@ def test_lenex_parser_keeps_heat_time_and_unknowns():
     assert summary['events'] == 2
     assert summary['races'] == 2
     assert summary['heat_times'] == 1
-    one = data['meet']['athletes'][0]['races'][0]
-    assert (one['heat'], one['lane'], one['time'], one['timeType']) == (3, 4, '09:16', 'heat')
-    two = data['meet']['athletes'][1]['races'][0]
-    assert (two['time'], two['timeType'], two['heat'], two['lane'], two['status']) == ('09:00', 'session', None, None, 'DNS')
+    assert isinstance(data, CompetitionSnapshot)
+    one, two = data.starts
+    heat = next(heat for heat in data.heats if heat.id == one.heatId)
+    assert (heat.num, one.lane, heat.time) == (3, 4, '09:16')
+    assert (data.sessions[0].time, two.heatId, two.lane, two.status) == ('09:00', None, None, 'DNS')
+    assert data.events[1].time is None
     assert len(summary['warnings']) == 2
 
 
@@ -84,10 +88,12 @@ def test_relay_roster_adds_starts_to_named_athletes():
     assert summary['athletes'] == 2
     assert summary['races'] == 2
     assert summary['heat_times'] == 2
-    races = [person['races'][0] for person in dataset['meet']['athletes']]
-    assert all(race['name'].startswith('4×50 м') for race in races)
-    assert all(race['team'] == 'Первый состав' for race in races)
-    assert all((race['heat'], race['lane'], race['time']) == (2, 2, '10:11') for race in races)
+    assert len(dataset.starts) == 1
+    race = dataset.starts[0]
+    assert set(race.athleteIds) == {person.id for person in dataset.athletes}
+    assert dataset.events[0].name.startswith('4×50 м')
+    assert race.team == 'Первый состав'
+    assert (dataset.heats[0].num, race.lane, dataset.heats[0].time) == (2, 2, '10:11')
 
 
 def test_reject_dtd_and_invalid_data():
@@ -101,7 +107,7 @@ def test_reject_dtd_and_invalid_data():
         publication_location(Path('C:/'), '2026/../GNP')
 
 
-def test_preview_publish_updates_only_athletes(prepared):
+def test_preview_publish_updates_only_athletes(prepared, monkeypatch):
     client, root, folder = prepared
     assert client.get('/api/athletes/status?publication_id=2026/GNP/01').json()['published'] is False
     params = payload()
@@ -112,15 +118,20 @@ def test_preview_publish_updates_only_athletes(prepared):
     assert review['source_sha256'] == hashlib.sha256(SAMPLE).hexdigest()
     assert not (folder / 'athletes.html').exists()
 
-    invalid = client.post('/api/athletes/publish', json={**params, 'source_sha256': '0' * 64})
+    publish = {'publication_id': params['publication_id'], 'review_id': review['review_id']}
+    invalid = client.post('/api/athletes/publish', json={**publish, 'review_id': '0' * 32})
     assert invalid.status_code == 409
     assert not (folder / 'athletes.html').exists()
 
-    publication = client.post('/api/athletes/publish', json={**params, 'source_sha256': review['source_sha256']})
+    def no_reparse(*args):
+        pytest.fail('Publishing must use the reviewed snapshot without LENEX')
+    monkeypatch.setattr('backend.app.parse_lenex', no_reparse)
+    publication = client.post('/api/athletes/publish', json=publish)
     assert publication.status_code == 200, publication.text
     assert publication.json()['url'] == '/2026/GNP/01/athletes.html'
     html = (folder / 'athletes.html').read_text(encoding='utf-8')
-    assert embedded_data(html)['meet']['athletes'][0]['last'] == 'Соколова'
+    assert embedded_data(html)['athletes'][0]['last'] == 'Соколова'
+    assert embedded_data(html)['schemaVersion'] == 1
     assert 'Кубок Водный' in html
     assert 'swimtab-data' in html
     assert 'ВЫМЫШЛЕНЫ' not in html
@@ -131,23 +142,73 @@ def test_preview_publish_updates_only_athletes(prepared):
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
     assert client.get('/api/athletes/status?publication_id=2026/GNP/01').json()['published'] is True
 
-    again = client.post('/api/athletes/publish', json={**params, 'source_sha256': review['source_sha256']})
+    again = client.post('/api/athletes/publish', json=publish)
     assert again.status_code == 200
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
     assert not any(path.name.startswith('.athletes-') for path in folder.iterdir())
+    assert {path.name for path in folder.iterdir()} == {'index.html', 'athletes.html'}
 
 
 def test_template_escapes_all_untrusted_metadata():
     dataset, _ = parse_lenex(SAMPLE, 'meet.lef')
+    dataset = dataset.model_dump(mode='json')
     attack = '</script><img src=x onerror=alert(1)>'
     dataset['meet']['name'] = attack
     dataset['meet']['city'] = '<b>city</b>'
-    dataset['meet']['athletes'][0]['last'] = attack
-    page = build_html(dataset, '2026/GNP/01').decode('utf-8')
+    dataset['athletes'][0]['last'] = attack
+    page = build_html(CompetitionSnapshot.model_validate(dataset), '2026/GNP/01').decode('utf-8')
     assert '<img src=x onerror=alert(1)>' not in page
     assert '<b>city</b>' not in page
     assert '&lt;b&gt;city&lt;/b&gt;' in page
-    assert embedded_data(page)['meet']['athletes'][0]['last'] == attack
+    assert embedded_data(page)['athletes'][0]['last'] == attack
+
+
+def test_review_is_scoped_and_expired():
+    dataset, _ = parse_lenex(SAMPLE, 'meet.lef')
+    reviews = ReviewStore()
+    token = reviews.save('session-a', '2026/GNP/01', dataset)
+    assert reviews.get(token, 'session-a', '2026/GNP/01') == dataset
+    assert reviews.get(token, 'session-b', '2026/GNP/01') is None
+    assert reviews.get(token, 'session-a', '2026/GNP/02') is None
+    replacement = reviews.save('session-a', '2026/GNP/01', dataset)
+    assert reviews.get(token, 'session-a', '2026/GNP/01') is None
+    assert reviews.get(replacement, 'session-a', '2026/GNP/01') == dataset
+    expired = ReviewStore(ttl=0)
+    assert expired.get(expired.save('a', 'b', dataset), 'a', 'b') is None
+
+
+def test_real_splash_compatibility_variants():
+    # These synthetic mutations reproduce quirks observed in actual exports,
+    # without committing real athlete/contact information.
+    sample = SAMPLE.decode('utf-8').replace('name="МКСШОР Вода"', 'type="UNATTACHED"')
+    sample = sample.replace(' birthdate="2013-04-04"', '')
+    sample = sample.replace('<ENTRY eventid="1" heatid="2" lane="4" />',
+                            '<ENTRY eventid="1" heatid="2" lane="0" status="DNS" />')
+    sample = sample.replace('<ATHLETES>', '<CONTACT city="Казань"/><ATHLETES>')
+    sample = sample.replace('<SESSIONS>', '<FACILITY/><POINTTABLE/><SESSIONS>')
+    dataset, summary = parse_lenex(sample.encode('utf-8'), 'meet.lef')
+    assert dataset.clubs[0].name == ''
+    assert dataset.athletes[0].year is None
+    assert dataset.starts[0].status == 'DNS'
+    assert dataset.starts[0].lane == 0
+    assert summary['results'] == 2
+    assert any('год рождения' in warning for warning in summary['warnings'])
+
+
+def test_multiple_results_same_event_not_overwritten():
+    extra = '<RESULT resultid="2" eventid="2" swimtime="00:01:06.99" />'
+    sample = SAMPLE.decode('utf-8').replace('</RESULTS>', extra + '</RESULTS>')
+    dataset, _ = parse_lenex(sample.encode('utf-8'), 'meet.lef')
+    assert {start.resultId for start in dataset.starts if start.resultId} == {'1', '2'}
+    assert any(start.result == '1:06.99' for start in dataset.starts)
+
+
+def test_incompatible_date_rejected(prepared):
+    client, _, folder = prepared
+    sample = SAMPLE.replace(b'2026-12-25', b'2026-12-26')
+    response = client.post('/api/athletes/check', json=payload(content=sample))
+    assert response.status_code == 422
+    assert not (folder / 'athletes.html').exists()
 
 
 def test_production_renderer_does_not_consume_design_mockups():

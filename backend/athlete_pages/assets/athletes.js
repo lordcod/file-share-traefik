@@ -3,18 +3,54 @@
   'use strict';
 
   const data = JSON.parse(document.getElementById('swimtab-data').textContent);
-  const athletes = data.meet.athletes;
-  const program = data.program;
-  const athleteById = new Map(athletes.map(athlete => [athlete.id, athlete]));
   const $ = (selector) => document.querySelector(selector);
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, char => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   })[char]);
   const normalize = (value) => String(value ?? '').trim().toLocaleLowerCase('ru').replace(/ё/g, 'е');
   const name = (athlete) => `${athlete.last} ${athlete.first}`.trim();
+  const clubById = new Map(data.clubs.map(club => [club.id, club.name]));
+  const eventById = new Map(data.events.map(event => [event.id, event]));
+  const sessionById = new Map(data.sessions.map(session => [session.id, session]));
+  const heatById = new Map(data.heats.map(heat => [heat.id, heat]));
+  const athletes = data.athletes.map(athlete => ({...athlete, club: clubById.get(athlete.clubId) || ''}))
+    .sort((a, b) => name(a).localeCompare(name(b), 'ru'));
+  const athleteById = new Map(athletes.map(athlete => [athlete.id, athlete]));
+  const startsByAthlete = new Map();
+  for (const start of data.starts) {
+    for (const id of start.athleteIds) {
+      if (!startsByAthlete.has(id)) startsByAthlete.set(id, []);
+      startsByAthlete.get(id).push(start);
+    }
+  }
+  const searchRows = athletes.map(athlete => normalize(`${name(athlete)} ${athlete.club} ${athlete.year ?? ''}`));
+  // Substring search (not just name prefixes) over a one-time trigram index.
+  // One/two-letter queries scan only cached strings; nothing is re-normalized
+  // or re-sorted while typing. Candidate lists follow display order.
+  const grams = value => new Set(Array.from({length: Math.max(0, value.length - 2)}, (_, i) => value.slice(i, i + 3)));
+  const searchIndex = new Map();
+  searchRows.forEach((value, i) => {
+    for (const gram of grams(value)) {
+      if (!searchIndex.has(gram)) searchIndex.set(gram, []);
+      searchIndex.get(gram).push(i);
+    }
+  });
+  const allIndices = searchRows.map((_, i) => i);
+  const details = athlete => [athlete.year == null ? '' : `${athlete.year} г. р.`, athlete.club].filter(Boolean).join(' · ');
+  const rounds = {PRE: 'Предварительные', SEM: 'Полуфинал', FIN: 'Финал', TIM: '', SOP: 'Переплыв'};
+  const eventTitle = event => [event.name, rounds[event.round] || ''].filter(Boolean).join(' · ');
+  function raceView(start) {
+    const event = eventById.get(start.eventId);
+    const session = sessionById.get(event.sessionId);
+    const heat = heatById.get(start.heatId);
+    return {...start, date: session.date, day: session.day, sessionNum: session.num,
+      num: event.num, name: eventTitle(event), heat: heat?.num ?? null,
+      time: heat?.time || event.time || session.time || null,
+      timeType: heat?.time ? 'heat' : event.time ? 'event' : session.time ? 'session' : 'unknown'};
+  }
   const statusLabels = {
     DNS: 'НЕ ЯВИЛСЯ', DNF: 'НЕ ФИНИШИРОВАЛ', DSQ: 'ДИСКВАЛИФИКАЦИЯ',
-    WDR: 'СНЯТ', SICK: 'БОЛЕН', EXH: 'ВНЕ КОНКУРСА',
+    WDR: 'СНЯТ', SICK: 'БОЛЕН', EXH: 'ВНЕ КОНКУРСА', RJC: 'ЗАЯВКА ОТКЛОНЕНА',
   };
   const timeLabels = {
     heat: 'Время заплыва', event: 'Начало дистанции',
@@ -25,11 +61,23 @@
 
   function matches(query) {
     const words = normalize(query).split(/\s+/).filter(Boolean);
-    if (!words.length) return [];
-    return athletes.filter(athlete => {
-      const value = normalize(`${name(athlete)} ${athlete.club} ${athlete.year}`);
-      return words.every(word => value.includes(word));
-    }).sort((a, b) => name(a).localeCompare(name(b), 'ru'));
+    if (!words.length) return {total: 0, visible: []};
+    let candidates = allIndices;
+    for (const word of words) {
+      for (const gram of grams(word)) {
+        const found = searchIndex.get(gram);
+        if (!found) return {total: 0, visible: []};
+        if (found.length < candidates.length) candidates = found;
+      }
+    }
+    let total = 0;
+    const visible = [];
+    for (const i of candidates) {
+      if (!words.every(word => searchRows[i].includes(word))) continue;
+      total++;
+      if (visible.length < 15) visible.push(athletes[i]);
+    }
+    return {total, visible};
   }
 
   function closeSuggestions() {
@@ -40,8 +88,7 @@
   function showSuggestions() {
     const list = $('#suggestions');
     const search = $('#search').value;
-    const found = matches(search);
-    const visible = found.slice(0, 15);
+    const {total, visible} = matches(search);
     $('#clear-search').hidden = !search;
     if (!search.trim()) {
       closeSuggestions();
@@ -51,9 +98,9 @@
       <button type="button" class="suggestion" role="option" data-id="${esc(athlete.id)}">
         <span class="suggestion-avatar" aria-hidden="true">${esc((athlete.last || '?').slice(0, 1) + (athlete.first || '?').slice(0, 1))}</span>
         <span class="suggestion-text"><strong>${esc(name(athlete))}</strong>
-        <small>${esc(athlete.year)} г. р. · ${esc(athlete.club)}</small></span>
-      </button>`).join('') + (found.length > visible.length
-        ? `<div class="suggestion-more">Ещё ${found.length - visible.length}. Уточните фамилию или имя.</div>` : '')
+        <small>${esc(details(athlete))}</small></span>
+      </button>`).join('') + (total > visible.length
+        ? `<div class="suggestion-more">Ещё ${total - visible.length}. Уточните фамилию или имя.</div>` : '')
       : '<div class="no-match">Нет совпадений. Попробуйте другую часть имени или название команды.</div>';
     list.hidden = false;
     $('#search').setAttribute('aria-expanded', 'true');
@@ -61,6 +108,7 @@
 
   function setTab(tab) {
     const isAthlete = tab === 'athlete';
+    if (!isAthlete && !$('#program-view').hasChildNodes()) renderProgram();
     $('#athlete-view').hidden = !isAthlete;
     $('#program-view').hidden = isAthlete;
     $('#tab-athlete').classList.toggle('active', isAthlete);
@@ -80,10 +128,10 @@
     return `<article class="race">
       <div class="race-clock"><strong>${esc(race.time || '—:—')}</strong><small>${esc(timeLabels[race.timeType] || timeLabels.unknown)}</small></div>
       <div class="race-name"><small>ДИСТАНЦИЯ № ${esc(race.num)}</small><h3>${esc(race.name)}</h3>
-        <div class="race-pills"><span>${race.heat ? `Заплыв ${esc(race.heat)}` : 'Заплыв не назначен'}</span><span>${race.lane ? `Дорожка ${esc(race.lane)}` : 'Дорожка не назначена'}</span>${race.team ? `<span>${esc(race.team)}</span>` : ''}</div>
+        <div class="race-pills"><span>${race.heat != null ? `Заплыв ${esc(race.heat)}` : 'Заплыв не назначен'}</span><span>${race.lane != null ? `Дорожка ${esc(race.lane)}` : 'Дорожка не назначена'}</span>${race.team ? `<span>${esc(race.team)}</span>` : ''}</div>
       </div>
       <div class="race-result">${status}${race.result ? `<strong>${esc(race.result)}</strong>` : ''}
-        ${race.place != null ? `<small>${esc(race.place)} место</small>` : ''}</div>
+        ${(race.places || []).map(place => `<small>${esc(place.place)} место${place.category ? ' · ' + esc(place.category) : ''}</small>`).join('')}</div>
     </article>`;
   }
 
@@ -94,7 +142,8 @@
       container.innerHTML = '<div class="surface empty-view"><h2>Найдите спортсмена</h2><p>Введите фамилию или имя выше, затем выберите спортсмена из списка.</p></div>';
       return;
     }
-    const races = athlete.races;
+    const races = (startsByAthlete.get(chosen) || []).map(raceView).sort((a, b) =>
+      a.date.localeCompare(b.date) || a.sessionNum - b.sessionNum || a.num - b.num || (a.heat ?? 0) - (b.heat ?? 0));
     const completed = races.filter(race => race.result || race.status).length;
     const next = races.find(race => !race.result && !race.status);
     const first = next ? `<section class="next-start" aria-label="Первый старт без опубликованного результата">
@@ -102,15 +151,15 @@
       <div class="next-start-body">
         <div class="next-time"><strong>${esc(next.time || '—:—')}</strong><span>${esc(timeLabels[next.timeType] || timeLabels.unknown)}</span></div>
         <div class="next-details"><h3>${esc(next.name)}</h3>
-          <div class="next-meta"><span>Дистанция № ${esc(next.num)}</span><span>${next.heat ? `Заплыв ${esc(next.heat)}` : 'Заплыв уточняется'}</span><span>${next.lane ? `Дорожка ${esc(next.lane)}` : 'Дорожка уточняется'}</span></div>
+          <div class="next-meta"><span>Дистанция № ${esc(next.num)}</span><span>${next.heat != null ? `Заплыв ${esc(next.heat)}` : 'Заплыв уточняется'}</span><span>${next.lane != null ? `Дорожка ${esc(next.lane)}` : 'Дорожка уточняется'}</span></div>
         </div>
       </div>
-      <p class="next-hint">${next.timeType === 'heat' ? 'В LENEX указано время заплыва.' : 'Точное время заплыва не указано. Данные могут измениться при обновлении протокола.'}</p>
+      <p class="next-hint">${next.timeType === 'heat' ? 'Организатор указал время заплыва.' : 'Точное время заплыва не указано. Данные могут измениться при обновлении протокола.'}</p>
     </section>` : '<div class="all-complete">Все старты имеют опубликованные результаты или статусы.</div>';
     const days = [...new Set(races.map(race => race.day))];
 
     container.innerHTML = `<section class="surface profile-card">
-      <div><h2>${esc(name(athlete))}</h2><p>${esc(athlete.year)} г. р. · ${esc(athlete.club)}</p></div>
+      <div><h2>${esc(name(athlete))}</h2><p>${esc(details(athlete))}</p></div>
       <div class="profile-actions"><div><strong>${races.length} <span>старт${races.length % 10 === 1 && races.length % 100 !== 11 ? '' : races.length % 10 >= 2 && races.length % 10 <= 4 && !(races.length % 100 >= 12 && races.length % 100 <= 14) ? 'а' : 'ов'}</span></strong><small>${completed} с результатом или статусом</small></div>
         <button id="copy-athlete" type="button" class="copy-button">Скопировать ссылку</button></div>
     </section>${races.length ? first : '<div class="all-complete">У спортсмена пока нет индивидуальных стартов.</div>'}
@@ -132,6 +181,10 @@
   }
 
   function renderProgram() {
+    const program = data.sessions.map(session => ({day: session.day,
+      rows: data.events.filter(event => event.sessionId === session.id).map(event =>
+        [event.time || session.time || '—:—', event.num, eventTitle(event), event.gender])
+    })).filter(section => section.rows.length);
     $('#program-view').innerHTML = program.map(section => `
       <h2 class="program-date">${esc(section.day)}</h2>
       <div class="program-day">${section.rows.map(([time, number, title, gender]) => `
@@ -158,7 +211,7 @@
   $('#search').addEventListener('keydown', event => {
     if (event.key === 'Escape') closeSuggestions();
     if (event.key === 'Enter') {
-      const first = matches($('#search').value)[0];
+      const first = matches($('#search').value).visible[0];
       if (first) { event.preventDefault(); choose(first.id); }
     }
     if (event.key === 'ArrowDown') {
@@ -201,7 +254,6 @@
   });
 
   const initialId = new URLSearchParams(location.search).get('athlete');
-  renderProgram();
   if (initialId && athleteById.has(initialId)) choose(initialId);
   else renderAthlete();
 })();

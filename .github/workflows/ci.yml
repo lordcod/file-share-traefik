@@ -60,3 +60,14 @@ jobs:
       - run: python scripts/render-athlete-fixture.py
       - run: npm run smoke:athletes
         working-directory: desk
+      - name: Test upload and automatic update in the panel
+        working-directory: desk
+        run: |
+          npm run dev -- --host 127.0.0.1 --port 4177 --strictPort > /tmp/swimtab-vite.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:4177/ >/dev/null && break
+            sleep 1
+          done
+          npm run smoke:athlete-panel

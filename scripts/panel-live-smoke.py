@@ -6,11 +6,17 @@ Or use FTP container to validate the public HTTPS path end-to-end:
     docker exec -e PANEL_SMOKE_BASE=https://panel.swimtab.ru file-share-ftp \
       python /tmp/panel-live-smoke.py
 Requires the container's existing FTP_USER and FTP_PASSWORD environment.
-Only reads endpoint data, performs one login, and logs out afterward.
+By default only reads endpoint data, performs one login, and logs out afterward.
+Optional PANEL_SMOKE_ATHLETES_PUBLICATION (an isolated SWIMTAB_TEST_ path)
+and PANEL_SMOKE_ATHLETES_FIXTURE enable the synthetic publication write smoke.
 """
 
+import base64
+import hashlib
 import json
 import os
+from pathlib import Path
+import re
 from http.cookies import SimpleCookie
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -28,6 +34,36 @@ def get(path, cookie=None):
             return response.status, json.loads(response.read()), response.headers
     except HTTPError as exc:
         return exc.code, None, exc.headers
+
+
+def smoke_athletes(publication, cookie, csrf):
+    """Optional write smoke, restricted to an explicitly isolated test event."""
+    assert re.fullmatch(r'\d{4}/SWIMTAB_TEST_[A-Za-z0-9_-]+/[A-Za-z0-9_-]+', publication)
+    fixture = Path(os.environ["PANEL_SMOKE_ATHLETES_FIXTURE"]).read_bytes()
+    status_path = "/api/athletes/status?publication_id=" + quote(publication, safe="")
+
+    def post(path, body):
+        request = Request(BASE + path, data=json.dumps(body).encode("utf-8"),
+                          headers={"Cookie": cookie, "X-CSRF-Token": csrf,
+                                   "Content-Type": "application/json"})
+        with urlopen(request, timeout=30) as response:
+            assert response.status == 200
+            return json.loads(response.read())
+
+    status, initial, _ = get(status_path, cookie)
+    assert status == 200 and not initial["published"]
+    review = post("/api/athletes/check", {
+        "publication_id": publication, "filename": "meet.lef",
+        "content_base64": base64.b64encode(fixture).decode("ascii"),
+    })
+    assert review["source_sha256"] == hashlib.sha256(fixture).hexdigest()
+    assert review["summary"]["athletes"] == 2 and review["summary"]["races"] == 2
+    assert get(status_path, cookie)[1]["published"] is False
+    publish = {"publication_id": publication, "review_id": review["review_id"]}
+    assert post("/api/athletes/publish", publish)["published"] is True
+    assert post("/api/athletes/publish", publish)["published"] is True
+    assert get(status_path, cookie)[1]["published"] is True
+    print("Athletes API: review once, publish twice, status and summary OK")
 
 
 def main():
@@ -82,6 +118,10 @@ def main():
         assert file_status == 200 and content.get("path") == path, "Publication file listing unavailable"
         assert any(file.get("name") == "index.html" for file in content.get("files", [])), \
             "Publication index missing from file listing"
+
+    athlete_test = os.getenv("PANEL_SMOKE_ATHLETES_PUBLICATION")
+    if athlete_test:
+        smoke_athletes(athlete_test, cookie, login["csrf_token"])
 
     request = Request(BASE + "/api/auth/logout", method="POST",
                       headers={"Cookie": cookie, "X-CSRF-Token": login["csrf_token"]})
