@@ -52,6 +52,10 @@ const (
 	trayMenuExit = 103
 
 	idiApplication = 32512
+	mbYesNo = 0x00000004
+	mbIconQuestion = 0x00000020
+	mbDefaultButton2 = 0x00000100
+	idYes = 6
 )
 
 var (
@@ -79,6 +83,7 @@ var (
 	trayGetCursorPos     = trayUser32.NewProc("GetCursorPos")
 	traySetForeground    = trayUser32.NewProc("SetForegroundWindow")
 	trayTrackPopupMenu   = trayUser32.NewProc("TrackPopupMenu")
+	trayMessageBox       = trayUser32.NewProc("MessageBoxW")
 	trayGetModuleHandle  = trayKernel32.NewProc("GetModuleHandleW")
 	trayNotifyIcon       = trayShell32.NewProc("Shell_NotifyIconW")
 
@@ -249,7 +254,7 @@ func (s *trayState) showMenu() {
 	trayMenuAppend(menu, mfString, trayMenuOpen, "Открыть SwimTab Sync")
 	trayMenuAppend(menu, mfString, trayMenuStop, "Остановить синхронизацию")
 	trayMenuAppend(menu, mfSeparator, 0, "")
-	trayMenuAppend(menu, mfString, trayMenuExit, "Выход")
+		trayMenuAppend(menu, mfString, trayMenuExit, "Завершить приложение")
 
 	var point trayPoint
 	if ok, _, _ := trayGetCursorPos.Call(uintptr(unsafe.Pointer(&point))); ok == 0 {
@@ -266,7 +271,12 @@ func (s *trayState) showMenu() {
 	case trayMenuStop:
 		trayInvoke(s.stop)
 	case trayMenuExit:
-		trayInvoke(s.exit)
+			message, _ := syscall.UTF16PtrFromString("Завершить SwimTab Sync?\n\nПрограмма перестанет работать в фоне и отправлять обновления. Сохранённые настройки останутся. Если включены автозапуск Windows и автовозобновление, программа и синхронизация могут запуститься снова.")
+			title, _ := syscall.UTF16PtrFromString("Завершить приложение")
+			answer, _, _ := trayMessageBox.Call(s.window, uintptr(unsafe.Pointer(message)), uintptr(unsafe.Pointer(title)), mbYesNo|mbIconQuestion|mbDefaultButton2)
+			if answer == idYes {
+				trayInvoke(s.exit)
+			}
 	}
 }
 

@@ -83,7 +83,7 @@ function stopWatching(message = ''): void {
 const validPreview = computed(() => Boolean(summary.value && reviewId.value))
 const pageUrl = computed(() => 'https://swimtab.ru/' + props.publication.id.split('/').map(encodeURIComponent).join('/') + '/athletes.html')
 // Published GitHub Release asset: a stable, public HTTPS download without login.
-const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.1/SwimTab-Sync.exe'
+const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.2/SwimTab-Sync.exe'
 const agentUrl = 'http://127.0.0.1:18765/'
 const contactTime = computed(() => publishTimeText(status.value?.live_last_seen_at ?? null))
 const liveState = computed(() => {
@@ -521,7 +521,7 @@ async function pollFile(): Promise<void> {
         <section class="maker-step" aria-labelledby="maker-agent-heading">
           <div class="maker-step-header"><span class="maker-number">1</span><div><h4 id="maker-agent-heading">Откройте SwimTab Sync</h4><p>На компьютере с Meet Manager запустите Live Info и программу SwimTab Sync. Нажмите «Обнаружить» и выберите это соревнование.</p></div></div>
           <div v-if="!demo" class="maker-agent-links">
-            <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.1 для Windows <IconArrowUpRight :size="14" /></a>
+            <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.2 для Windows <IconArrowUpRight :size="14" /></a>
             <a :href="agentUrl" target="_blank" rel="noopener noreferrer">Открыть запущенную программу <IconArrowUpRight :size="14" /></a>
           </div>
         </section>
@@ -549,7 +549,7 @@ async function pollFile(): Promise<void> {
           <h4>{{ status.live_bound ? 'Управление обновлением' : 'Завершите подключение' }}</h4>
           <p class="maker-muted maker-compact">{{ status.live_bound ? 'Откройте SwimTab Sync, чтобы проверить работу, приостановить или возобновить обновление. Сохранение подключения и автозапуск настраиваются там же.' : 'Ключ уже создан. Откройте SwimTab Sync на компьютере с Meet Manager, выберите соревнование и запустите синхронизацию. Если ключ потерян, замените его в настройках ниже.' }}</p>
           <a v-if="!demo" class="primary-button maker-publish maker-primary-link" :href="agentUrl" target="_blank" rel="noopener noreferrer">Открыть SwimTab Sync <IconArrowUpRight :size="15" /></a>
-          <div v-if="!demo" class="maker-agent-links maker-secondary-link"><a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.1 для Windows <IconArrowUpRight :size="14" /></a></div>
+          <div v-if="!demo" class="maker-agent-links maker-secondary-link"><a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.2 для Windows <IconArrowUpRight :size="14" /></a></div>
         </section>
       </template>
       <p v-if="liveError" class="maker-error" role="alert">{{ liveError }}</p>

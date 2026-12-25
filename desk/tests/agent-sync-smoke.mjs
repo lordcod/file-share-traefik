@@ -26,6 +26,9 @@ const baseline = {
 }
 let state = { ...baseline }
 let offline = false
+let exitRequests = 0
+let stopRequests = 0
+let exitCsrf = ''
 const server = createServer(async (req, res) => {
   const headers = { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' }
   if (req.url === '/' && req.method === 'GET') {
@@ -41,6 +44,20 @@ const server = createServer(async (req, res) => {
   if (req.url === '/start' && req.method === 'POST') {
     res.writeHead(400, headers)
     res.end(JSON.stringify({ error: 'Ключ не принят, повторите ввод.' }))
+    return
+  }
+  if (req.url === '/stop' && req.method === 'POST') {
+    stopRequests++
+    state = { ...state, Phase: 'stopped', Message: 'Синхронизация остановлена.', ResumeEnabled: false }
+    res.writeHead(200, headers)
+    res.end(JSON.stringify(state))
+    return
+  }
+  if (req.url === '/exit' && req.method === 'POST') {
+    exitRequests++
+    exitCsrf = req.headers['x-csrf-token']
+    res.writeHead(200, headers)
+    res.end('{"ok":true}')
     return
   }
   res.writeHead(404, headers)
@@ -63,6 +80,9 @@ try {
   ]) {
     state = { ...baseline }
     offline = false
+    exitRequests = 0
+    stopRequests = 0
+    exitCsrf = ''
     const page = await browser.newPage({ viewport })
     await page.goto(url)
     await page.waitForFunction(() => document.getElementById('phase')?.textContent === 'Остановлена с ошибкой')
@@ -75,6 +95,8 @@ try {
     const statusBox = await page.locator('#statusCard').boundingBox()
     const sourceBox = await page.getByText('1. Источник').boundingBox()
     assert(statusBox && sourceBox && statusBox.y < sourceBox.y, 'status must be visible before technical setup')
+    assert.equal(await page.locator('#statusCard #exit').isVisible(), true)
+    assert.equal(await page.locator('#statusCard #exit').isEnabled(), true)
     await page.screenshot({ path: `${dir}/agent-sync-${label}-failed.png`, fullPage: true })
 
     // A rejected local start must not silently erase the operator's key.
@@ -95,9 +117,46 @@ try {
     assert.equal(await page.locator('#start').isDisabled(), true)
     offline = false
     await page.waitForFunction(() => document.getElementById('phase')?.textContent === 'Синхронизируется', null, { timeout: 5000 })
+
+    // Stop only suspends publishing; the local management page stays connected.
+    await page.getByRole('button', { name: 'Остановить синхронизацию' }).click()
+    await page.waitForFunction(() => document.getElementById('phase')?.textContent === 'Остановлена', null, { timeout: 5000 })
+    assert.equal(stopRequests, 1)
+    assert.equal(exitRequests, 0)
+    assert.equal(await page.getByRole('button', { name: 'Завершить приложение' }).count(), 1)
+
+    // Both future-start switches are disclosed, but neither is changed on exit.
+    state = { ...state, Phase: 'ready', Message: 'Ожидает запуска.', ResumeEnabled: true, StartupEnabled: true }
+    await page.waitForFunction(() => document.getElementById('phase')?.textContent === 'Ожидает запуска', null, { timeout: 5000 })
+    await page.locator('#exit').click()
+    const dialog = page.getByRole('dialog', { name: 'Завершить SwimTab Sync?' })
+    await dialog.waitFor()
+    assert.match(await page.locator('#exitDetails').innerText(), /Автовозобновление включено/)
+    assert.match(await page.locator('#exitDetails').innerText(), /Автозапуск Windows включён/)
+    const modalBox = await dialog.boundingBox()
+    assert(modalBox && modalBox.x >= 0 && modalBox.x + modalBox.width <= viewport.width + 1)
+    await dialog.getByRole('button', { name: 'Остаться' }).click()
+    assert.equal(exitRequests, 0, 'cancel must not terminate the app')
+    await page.locator('#exit').click()
+    await page.keyboard.press('Escape')
+    assert.equal(await dialog.isVisible(), false, 'Escape must dismiss the dialog')
+    assert.equal(exitRequests, 0)
+    await page.locator('#exit').click()
+    await dialog.getByRole('button', { name: 'Завершить приложение' }).click()
+    await page.waitForFunction(() => document.getElementById('phase')?.textContent === 'Агент закрыт')
+    assert.equal(exitRequests, 1)
+    assert.equal(exitCsrf, 'mock-test-csrf')
+    assert.match(await page.locator('#message').innerText(), /Приложение завершено/)
+    assert.equal(await page.locator('#exit').isDisabled(), true)
+    assert.equal(await page.locator('#stop').isDisabled(), true)
+    await page.waitForTimeout(1700)
+    assert.equal(exitRequests, 1, 'completion must not issue a second exit')
+    assert.equal(await phase.getAttribute('data-state'), 'exited')
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true)
+    await page.screenshot({ path: `${dir}/agent-sync-${label}-exited.png`, fullPage: true })
     await page.close()
   }
-  console.log('PASS: failure / historical success / start / heartbeat / network loss and recovery at 390px and desktop')
+  console.log('PASS: status / stop / exit confirmation / CSRF / one-shot shutdown / network recovery at 390px and desktop')
 } finally {
   if (browser) await browser.close()
   await new Promise((resolveClose) => server.close(resolveClose))

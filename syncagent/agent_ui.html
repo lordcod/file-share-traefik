@@ -23,21 +23,24 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 #error,#connectionError{color:#a33630;background:#fff0ee;border:1px solid #f1d6d2;padding:10px;border-radius:6px;white-space:pre-wrap}
 #statusCard[data-state="failed"]{border-color:#e4b7b2}
 .status .actions{grid-column:1/-1;margin-top:0}.status .actions button{white-space:normal}
+.status .actions button{flex:1 1 190px}.status #exit{color:#8e3530;border-color:#d6b8b5}
 #runContext,#success,#contact{overflow-wrap:anywhere}
 .actions{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}.actions .primary{flex:1}
 .check{display:flex;align-items:center;gap:8px}.check input{width:17px;min-height:17px;height:17px;flex:none;margin:0;padding:0;accent-color:#166a9d}
+dialog{width:min(440px,calc(100% - 24px));max-height:calc(100% - 24px);overflow:auto;padding:22px;border:1px solid #c5d5e0;border-radius:12px;color:#193044;background:white;box-shadow:0 12px 50px #19304435}
+dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .actions{justify-content:flex-end}dialog .actions button{white-space:normal}
 [hidden]{display:none!important}@media(max-width:500px){main{margin:20px auto;padding:0 12px 24px}.card{padding:15px}.row{flex-wrap:wrap}.row input{flex-basis:100%}}
 </style>
 </head>
 <body>
 <main>
-<header><div class="brand">SwimTab <span> / Sync</span></div><button id="exit" type="button">Выход</button></header>
+<header><div class="brand">SwimTab <span> / Sync</span></div></header>
 <h1>Публикация из Meet Manager</h1>
 <p class="muted">Автоматическое обновление через Live Info. Для разовой публикации файла LENEX используйте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>.</p>
 <section class="card status" id="statusCard" aria-live="polite">
   <div><strong>Синхронизация</strong><p id="message">Получаем состояние агента…</p><p id="runContext" class="muted" hidden></p><p id="nextAction" hidden></p><div class="muted" id="contact"></div><div class="muted" id="success"></div></div><span id="phase">—</span>
-  <div class="actions"><button id="stop" type="button" disabled>Остановить</button></div>
-  <div class="muted" style="grid-column:1/-1">Закрытие вкладки не останавливает агент. «Выход» завершает работу; при включённом автовозобновлении следующий запуск восстановит подключение.</div>
+  <div class="actions"><button id="stop" type="button" disabled>Остановить синхронизацию</button><button id="exit" type="button" disabled>Завершить приложение</button></div>
+  <div id="lifecycleHint" class="muted" style="grid-column:1/-1">Закрытие вкладки не останавливает программу. «Остановить синхронизацию» прекращает передачу, но оставляет программу открытой. «Завершить приложение» полностью закрывает её.</div>
 </section>
 <p id="connectionError" role="alert" hidden>Нет связи с локальным агентом. Текущий статус неизвестен.</p>
 <p id="error" role="alert" hidden></p>
@@ -62,7 +65,7 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 <div id="pairingOptions" hidden>
   <label class="check"><input id="remember" type="checkbox"> Запомнить подключение на этом компьютере</label>
   <label class="check"><input id="resume" type="checkbox"> Возобновлять синхронизацию при запуске агента</label>
-  <p class="muted">Ключ хранится в зашифрованном виде в профиле Windows. Автовозобновление действует только для этого соревнования и публикации. «Остановить» отключает его до нового запуска синхронизации.</p>
+  <p class="muted">Ключ хранится в зашифрованном виде в профиле Windows. Автовозобновление действует только для этого соревнования и публикации. «Остановить синхронизацию» отключает его до нового запуска синхронизации.</p>
   <button id="forget" type="button" hidden>Удалить сохранённое подключение</button>
 </div>
 <div id="startupOptions" hidden>
@@ -72,6 +75,12 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 <p class="muted" id="configError" role="alert" hidden></p>
 <div class="actions"><button id="start" type="button" class="primary" disabled>Запустить синхронизацию</button></div>
 </section>
+<dialog id="exitDialog" aria-labelledby="exitTitle" aria-describedby="exitDetails">
+  <h2 id="exitTitle">Завершить SwimTab Sync?</h2>
+  <p>Программа перестанет работать в фоне и отправлять обновления. Вкладку после этого можно закрыть.</p>
+  <p id="exitDetails" class="muted"></p>
+  <div class="actions"><button id="cancelExit" type="button">Остаться</button><button id="confirmExit" type="button" class="primary">Завершить приложение</button></div>
+</dialog>
 </main>
 <script nonce="__CSRF__">
 "use strict";
@@ -168,7 +177,7 @@ async function action(path,body){
   if(path==="/detect"){showPhase("detecting");$("message").textContent="Проверяем Live Info и каталог…"}
   try{
     const next=await request(path,body);
-    if(path==="/exit"){exited=true;showPhase("exited");$("message").textContent="Агент завершил работу. Вкладку можно закрыть.";$("nextAction").hidden=true;$("contact").textContent="";if(state?.LastSuccess)$("success").textContent="Последняя успешная публикация (история): "+new Date(state.LastSuccess).toLocaleString("ru-RU");return}
+    if(path==="/exit"){exited=true;showPhase("exited");$("message").textContent="Приложение завершено. Вкладку можно закрыть.";$("lifecycleHint").textContent="SwimTab Sync больше не работает в фоне. Эту вкладку можно закрыть.";$("nextAction").hidden=true;$("contact").textContent="";if(state?.LastSuccess)$("success").textContent="Последняя успешная публикация (история): "+new Date(state.LastSuccess).toLocaleString("ru-RU");return}
     if(path==="/detect")$("source").value=next.Source;
     if(path==="/start")$("token").value="";
     render(next);
@@ -186,7 +195,15 @@ $("startup").addEventListener("change",()=>action("/startup",{Enabled:$("startup
 $("forget").addEventListener("click",()=>{$("remember").checked=false;$("resume").checked=false;action("/forget",{})});
 $("start").addEventListener("click",()=>action("/start",{PublicationID:selected,Token:$("token").value,Remember:$("remember").checked,Resume:$("resume").checked}));
 $("stop").addEventListener("click",()=>action("/stop",{}));
-$("exit").addEventListener("click",()=>action("/exit",{}));
+$("exit").addEventListener("click",()=>{
+  if(busy||exited||disconnected||!state)return;
+  const resume=state.ResumeEnabled?"Автовозобновление включено: при следующем запуске синхронизация может начаться снова.":"Автовозобновление выключено: синхронизацию нужно будет запустить вручную.";
+  const startup=state.StartupEnabled?"Автозапуск Windows включён: программа может снова открыться при следующем входе в Windows.":"Автозапуск Windows выключен.";
+  $("exitDetails").textContent="Сохранённое подключение и настройки останутся. "+resume+" "+startup;
+  $("exitDialog").showModal();
+});
+$("cancelExit").addEventListener("click",()=>$("exitDialog").close());
+$("confirmExit").addEventListener("click",()=>{$("exitDialog").close();action("/exit",{})});
 refresh();setInterval(refresh,1500);
 </script>
 </body>

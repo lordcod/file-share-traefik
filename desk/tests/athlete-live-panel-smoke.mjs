@@ -61,7 +61,7 @@ try {
   const download = page.getByRole('link', { name: /Скачать SwimTab Sync.*для Windows/ })
   await download.waitFor()
   assert.equal(await download.getAttribute('href'),
-    'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.1/SwimTab-Sync.exe')
+    'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.2/SwimTab-Sync.exe')
   assert.equal(await page.getByText('URL синхронизации', { exact: true }).isVisible(), false)
   const name = page.getByLabel('Название соревнования в Meet Manager', { exact: true })
   await name.fill('Название из Meet Manager')
