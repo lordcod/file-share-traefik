@@ -30,6 +30,7 @@ def decode_competition(xml):
         raise ValueError('Ожидается одно соревнование в файле LENEX.')
     missing_clubs = set()
     missing_birthdates = set()
+    missing_names = {}
     entry_statuses = {}
     for node in tree.iter():
         order = _CHILDREN.get(node.tag)
@@ -46,6 +47,13 @@ def decode_competition(xml):
         if node.tag == 'ATHLETE' and not node.get('birthdate'):
             missing_birthdates.add(node)
             node.set('birthdate', '0001-01-01')
+        # Splash may export incomplete names (e.g. lastname only).
+        # LenexPy requires both attributes; preserve the actual absence.
+        if node.tag == 'ATHLETE':
+            for field in ('firstname', 'lastname'):
+                if not node.get(field):
+                    missing_names.setdefault(node, []).append(field)
+                    node.set(field, '__SWIMTAB_MISSING__')
         if node.tag == 'ENTRY' and node.get('status') not in (None, 'EXH', 'RJC', 'SICK', 'WDR'):
             entry_statuses[node] = node.attrib.pop('status')
     data = decode_lef_bytes(ET.tostring(tree, encoding='utf-8'))
@@ -81,6 +89,8 @@ def decode_competition(xml):
             for person_xml, person in zip(club_xml.findall('./ATHLETES/ATHLETE'), club.athletes):
                 if person_xml in missing_birthdates:
                     person.birthdate = None
+                for field in missing_names.get(person_xml, ()):
+                    setattr(person, field, '')
                 for entry_xml, entry in zip(person_xml.findall('./ENTRIES/ENTRY'), person.entries):
                     if entry_xml in entry_statuses:
                         entry.status = entry_statuses[entry_xml]

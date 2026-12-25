@@ -148,6 +148,7 @@ class CompetitionSnapshot(Entity):
             ('Не указаны дорожки', missing_lane),
             ('Время не указано', missing_time),
             ('Не указан год рождения', sum(a.year is None for a in self.athletes)),
+            ('Неполное имя спортсмена', sum(not a.first or not a.last for a in self.athletes)),
             ('Эстафеты без состава', sum(s.relay and not s.athleteIds for s in self.starts)),
         ):
             if count:

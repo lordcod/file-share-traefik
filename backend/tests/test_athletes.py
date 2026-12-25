@@ -195,6 +195,16 @@ def test_real_splash_compatibility_variants():
     assert any('год рождения' in warning for warning in summary['warnings'])
 
 
+def test_missing_names_in_splash_entries():
+    sample = SAMPLE.decode('utf-8').replace(' firstname="Арина"', '')
+    sample = sample.replace(' lastname="Иванов"', ' lastname=""')
+    dataset, summary = parse_lenex(sample.encode('utf-8'), 'entries.lef')
+    assert [(a.first, a.last) for a in dataset.athletes] == [('', 'Соколова'), ('Павел', '')]
+    assert len(dataset.starts) == 2
+    assert 'Неполное имя спортсмена: 2' in summary['warnings']
+    assert '__SWIMTAB_MISSING__' not in build_html(dataset, '2026/GNP/01').decode('utf-8')
+
+
 def test_multiple_results_same_event_not_overwritten():
     extra = '<RESULT resultid="2" eventid="2" swimtime="00:01:06.99" />'
     sample = SAMPLE.decode('utf-8').replace('</RESULTS>', extra + '</RESULTS>')
