@@ -22,7 +22,7 @@
   <main id="content" class="content-shell">
     <section class="meet-summary" aria-labelledby="page-heading">
       <div class="layout">
-        <div class="meet-eyebrow">Мой старт <span class="search-count">{{ athlete_count }} участников</span></div>
+        <div class="meet-eyebrow"><span>Когда плывёт мой спортсмен?</span><span class="search-count">{{ athlete_count }} участников</span></div>
         <h1 id="page-heading"><span id="meet-intro-name">{{ meet.name }}</span></h1>
         <p class="meet-context"><span id="meet-intro-date">{{ meet.date }}</span><span id="meet-intro-city" {% if not meet.city %}hidden{% endif %}>{{ meet.city }}</span><span id="meet-panel-pool">{{ meet.pool }}</span></p>
       </div>

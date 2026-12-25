@@ -200,20 +200,26 @@
     $('#tab-program').tabIndex = isAthlete ? -1 : 0;
   }
 
-  function renderRace(race) {
+  function renderRace(race, featured = false) {
     const completed = Boolean(race.result || race.status);
     const status = race.status
       ? `<strong class="status-text">${esc(statusLabels[race.status] || race.status)}</strong>`
       : completed ? '<span class="state">Результат</span>'
         : '<span class="state upcoming">Результат не опубликован</span>';
-    return `<article class="race">
-      <div class="race-name"><small>Дистанция № ${esc(race.num)}</small><h3>${esc(race.name)}</h3>
-        <div class="race-pills"><span>${race.heat != null ? `Заплыв ${esc(race.heat)}` : 'Заплыв не назначен'}</span><span>${race.lane != null ? `Дорожка ${esc(race.lane)}` : 'Дорожка не назначена'}</span>${race.team ? `<span>${esc(race.team)}</span>` : ''}</div>
-        <div class="race-clock"><strong class="${race.timeType === 'heat' ? '' : 'fallback-time'}">${esc(displayTime(race))}</strong><small>${esc(timeLabels[race.timeType] || timeLabels.unknown)}</small></div>
-      </div>
-      <div class="race-result">${race.result ? `<strong>${esc(race.result)}</strong>${race.status ? status : ''}` : status}
-        ${(race.places || []).map(place => `<small>${esc(place.place)} место${place.category ? ' · ' + esc(place.category) : ''}</small>`).join('')}
-        <button type="button" class="race-program-link" data-program-event="${esc(race.eventId)}" data-program-heat="${esc(race.heatId)}">В программе</button>
+    const programLabel = race.heatId ? 'Заплыв в программе' : 'Дистанция в программе';
+    return `<article class="start-card ${featured ? 'next-start' : 'race'}" ${featured ? 'aria-labelledby="next-heading"' : ''}>
+      ${featured ? `<div class="next-start-head"><span class="next-label">Первый старт без результата</span><span class="next-day">${esc(race.day)}</span></div>` : ''}
+      <div class="start-card-body">
+        <div class="start-description ${featured ? 'next-details' : 'race-name'}">
+          <small class="start-number">Дистанция № ${esc(race.num)}</small>
+          <h3${featured ? ' id="next-heading"' : ''}>${esc(race.name)}</h3>
+          <div class="start-meta ${featured ? 'next-meta' : 'race-pills'}"><span>${race.heat != null ? `Заплыв ${esc(race.heat)}` : 'Заплыв не назначен'}</span><span>${race.lane != null ? `Дорожка ${esc(race.lane)}` : 'Дорожка не назначена'}</span>${race.team ? `<span>${esc(race.team)}</span>` : ''}</div>
+        </div>
+        <div class="start-clock ${featured ? 'next-time' : 'race-clock'}"><strong class="${race.timeType === 'heat' ? '' : 'fallback-time'}">${esc(displayTime(race))}</strong><small>${esc(timeLabels[race.timeType] || timeLabels.unknown)}</small></div>
+        <div class="start-outcome ${featured ? 'next-outcome' : 'race-result'}">
+          ${featured ? '' : `<div class="start-result-value">${race.result ? `<strong>${esc(race.result)}</strong>${race.status ? status : ''}` : status}${(race.places || []).map(place => `<small>${esc(place.place)} место${place.category ? ' · ' + esc(place.category) : ''}</small>`).join('')}</div>`}
+          <button type="button" class="start-program-link ${featured ? 'next-program-link' : 'race-program-link'}" aria-label="Открыть ${race.heatId ? 'заплыв' : 'дистанцию'} в программе" data-program-event="${esc(race.eventId)}" data-program-heat="${esc(race.heatId)}">${programLabel} <span aria-hidden="true">↗</span></button>
+        </div>
       </div>
     </article>`;
   }
@@ -231,16 +237,7 @@
       a.date.localeCompare(b.date) || a.sessionNum - b.sessionNum || a.num - b.num || (a.heat ?? 0) - (b.heat ?? 0));
     const completed = races.filter(race => race.result || race.status).length;
     const next = races.find(race => !race.result && !race.status);
-    const first = next ? `<section class="next-start" aria-labelledby="next-heading">
-      <div class="next-start-head"><span class="next-label">Первый старт без результата</span><span class="next-day">${esc(next.day)}</span></div>
-      <div class="next-start-body">
-        <div class="next-details"><h3 id="next-heading">${esc(next.name)}</h3>
-          <div class="next-meta"><span>Дистанция № ${esc(next.num)}</span><span>${next.heat != null ? `Заплыв ${esc(next.heat)}` : 'Заплыв уточняется'}</span><span>${next.lane != null ? `Дорожка ${esc(next.lane)}` : 'Дорожка уточняется'}</span></div>
-        </div>
-        <div class="next-time"><strong class="${next.timeType === 'heat' ? '' : 'fallback-time'}">${esc(displayTime(next))}</strong><span>${esc(timeLabels[next.timeType] || timeLabels.unknown)}</span></div>
-      </div>
-      <button type="button" class="next-program-link" data-program-event="${esc(next.eventId)}" data-program-heat="${esc(next.heatId)}">${next.heatId ? 'Открыть заплыв в программе' : 'Открыть дистанцию в программе'} <span aria-hidden="true">→</span></button>
-    </section>` : '';
+    const first = next ? renderRace(next, true) : '';
     const otherRaces = next ? races.filter(race => race !== next) : races;
     const days = [...new Set(otherRaces.map(race => race.day))];
 
@@ -253,7 +250,7 @@
     ${next && otherRaces.length ? '<h3 class="remaining-title">Остальные старты и результаты</h3>' : ''}
     ${days.map(day => {
       const rows = otherRaces.filter(race => race.day === day);
-      return `<div class="day-divider">${esc(day)} <span></span><small>${rows.length} стартов</small></div><div class="races">${rows.map(renderRace).join('')}</div>`;
+      return `<div class="day-divider">${esc(day)} <span></span><small>${rows.length} ${countLabel(rows.length, 'старт', 'старта', 'стартов')}</small></div><div class="races">${rows.map(race => renderRace(race)).join('')}</div>`;
     }).join('')}
     <div class="browse-section"><span>${races.length === 1 ? 'У спортсмена один старт.' : 'Общая программа соревнований'}</span><button class="browse-program" type="button" data-browse-program>Посмотреть все дистанции <span aria-hidden="true">→</span></button></div>`;
 

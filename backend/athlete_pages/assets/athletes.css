@@ -423,3 +423,76 @@ body { min-height: 100vh; display: flex; flex-direction: column; }
   .footer-inner .footer-description { display: none; }
   .footer-inner > a { font-size: 11px; }
 }
+
+/* A shared visual grammar for every start, including the featured one. */
+.profile-card { padding: 14px 16px; align-items: center; gap: 12px; }
+.profile-card .profile-identity { min-width: 0; }
+.profile-card .profile-actions { flex: 0 0 auto; align-items: center; }
+.profile-card .profile-button, .profile-card .copy-button { min-height: 40px; font-size: 12px; padding: 8px 12px; }
+.starts-title { gap: 8px 16px; flex-wrap: wrap; margin: 16px 0 10px; }
+.starts-title .section-title { display: flex; align-items: center; gap: 5px; }
+.starts-title .start-count { margin-left: 0; flex: none; }
+.starts-title > span { font-size: 12px; }
+.start-card { display: block; min-width: 0; padding: 0; }
+.start-card-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(116px, 180px) minmax(145px, 230px); align-items: center; gap: 16px; padding: 14px 16px; }
+.start-description, .start-clock, .start-outcome { min-width: 0; }
+.start-description { border: 0; padding: 0; }
+.start-description .start-number { display: block; font-size: 11px; font-weight: 500; color: #59788e; line-height: 1.4; }
+.start-description h3 { margin: 3px 0 6px; font-size: 16px; line-height: 1.3; overflow-wrap: anywhere; }
+.start-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 10px; }
+.start-meta span { font-size: 12px; color: #496a81; background: none; padding: 0; border: 0; }
+.start-clock { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 3px; margin: 0; max-width: none; }
+.start-clock strong { display: block; font-size: 23px; font-weight: 700; line-height: 1.1; color: #216ca6; font-variant-numeric: tabular-nums; }
+.start-clock strong.fallback-time { font-size: 18px; color: #52768f; }
+.start-clock small { display: block; font-size: 11px; line-height: 1.4; color: #56758b; font-weight: 500; margin: 0; }
+.start-outcome { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 5px; text-align: right; }
+.start-result-value { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 0; }
+.start-result-value strong, .start-result-value small { margin: 0; }
+.start-result-value small { line-height: 1.4; }
+.start-program-link { display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px; min-height: 36px; border: 0; padding: 4px 0; margin: 0; background: transparent; color: #216ca6; font-size: 12px; font-weight: 650; line-height: 1.4; text-align: right; text-decoration: none; }
+.start-program-link:hover { text-decoration: underline; }
+.next-start.start-card { padding: 0; margin-bottom: 14px; }
+.next-start-head { margin: 0; padding: 9px 16px; gap: 4px 12px; align-items: center; flex-wrap: wrap; border-color: #c9deed; }
+.next-start-head .next-label { font-size: 12px; }
+.next-start-head .next-day { font-size: 11px; }
+.next-start .start-description h3 { font-size: 17px; }
+.next-start .start-clock strong:not(.fallback-time) { font-size: 26px; }
+.next-start .start-program-link { color: #195e91; }
+.remaining-title { margin: 15px 0 6px; }
+
+@media (max-width: 700px) {
+  .start-card-body { grid-template-columns: minmax(0, 1fr) minmax(80px, 108px); gap: 9px 12px; align-items: start; padding: 12px; }
+  .start-description h3, .next-start .start-description h3 { font-size: 15px; margin: 2px 0 5px; }
+  .start-description .start-number { font-size: 11px; }
+  .start-meta { gap: 3px 8px; }
+  .start-meta span { font-size: 12px; }
+  .start-clock { align-items: flex-end; text-align: right; gap: 4px; padding-top: 1px; }
+  .start-clock strong, .next-start .start-clock strong:not(.fallback-time) { font-size: 23px; }
+  .start-clock strong.fallback-time { font-size: 16px; white-space: normal; }
+  .start-clock small { font-size: 10px; max-width: 108px; }
+  .start-outcome { grid-column: 1 / -1; flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid #e3ebf0; padding-top: 4px; text-align: left; }
+  .start-result-value { align-items: flex-start; flex: 1 1 0; }
+  .start-result-value strong { font-size: 16px; }
+  .start-result-value .status-text { font-size: 12px; }
+  .start-result-value .state { font-size: 11px; }
+  .start-result-value small { font-size: 11px; }
+  .start-program-link, .race-result .start-program-link { margin: 0; flex: 0 1 auto; min-height: 44px; font-size: 11px; padding: 3px 0; }
+  .next-start .start-outcome { justify-content: flex-end; border-color: #c9deed; }
+  .next-start .start-program-link { width: 100%; justify-content: space-between; text-align: left; }
+  .next-start-head { padding: 8px 12px; }
+  .next-start-head .next-label, .next-start-head .next-day { font-size: 11px; }
+}
+@media (max-width: 560px) {
+  .meet-eyebrow { align-items: baseline; gap: 8px; }
+  .meet-eyebrow > span:first-child { min-width: 0; }
+  .meet-eyebrow .search-count { flex: none; }
+  .profile-card { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: stretch; gap: 9px; padding: 12px; margin-bottom: 12px; }
+  .profile-card .profile-identity h2 { font-size: 19px; line-height: 1.25; margin-bottom: 3px; }
+  .profile-card .profile-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; width: 100%; padding: 0; border: 0; }
+  .profile-card .profile-button, .profile-card .copy-button { justify-content: center; min-height: 40px; padding: 6px; font-size: 11px; }
+  .starts-title { margin: 13px 0 9px; gap: 5px; }
+  .starts-title .section-title { font-size: 15px; }
+  .starts-title > span { font-size: 11px; }
+  .remaining-title { margin-top: 14px; }
+  .day-divider { font-size: 12px; }
+}
