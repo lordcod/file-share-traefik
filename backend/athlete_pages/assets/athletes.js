@@ -72,6 +72,7 @@
       athleteById, eventById, sessionById, heatById,
       eventsBySession, heatsByEvent, startsByEvent, eventCounts,
       startsByAthlete, searchRows: rows, searchIndex,
+      surnamePrefixes: indexedAthletes.map(athlete => normalize(athlete.last)),
       allIndices: rows.map((_, i) => i),
     };
   }
@@ -94,9 +95,12 @@
     WDR: 'СНЯТ', SICK: 'БОЛЕН', EXH: 'ВНЕ КОНКУРСА', RJC: 'ЗАЯВКА ОТКЛОНЕНА',
   };
   const timeLabels = {
-    heat: 'Время заплыва', event: 'Начало дистанции',
-    session: 'Начало сессии', unknown: 'Время не указано',
+    heat: 'Время заплыва', event: 'Начало дистанции · не время заплыва',
+    session: 'Начало сессии · не время заплыва', unknown: 'Время не указано',
   };
+  const displayTime = race => race.time
+    ? (race.timeType === 'heat' ? race.time : `с ${race.time}`)
+    : '—';
   const stageLabels = {
     0: '', 1: 'Заявки', 2: 'Заплывы сформированы',
     3: 'Идёт', 4: 'Предварительные', 5: 'Официальные',
@@ -111,6 +115,7 @@
 
   let chosen = null;
   let chosenPerson = null;
+  let activeOption = -1;
   const expandedEvents = new Set();
   const expandedExtras = new Set();
 
@@ -126,39 +131,60 @@
       }
     }
     let total = 0;
-    const visible = [];
+    const preferred = [], other = [];
     for (const i of candidates) {
       if (!words.every(word => model.searchRows[i].includes(word))) continue;
       total++;
-      if (visible.length < 15) visible.push(model.athletes[i]);
+      const bucket = model.surnamePrefixes[i].startsWith(words[0]) ? preferred : other;
+      if (bucket.length < 15) bucket.push(model.athletes[i]);
     }
-    return {total, visible};
+    return {total, visible: preferred.concat(other).slice(0, 15)};
   }
 
   function closeSuggestions() {
     $('#suggestions').hidden = true;
     $('#search').setAttribute('aria-expanded', 'false');
+    $('#search').removeAttribute('aria-activedescendant');
+    activeOption = -1;
+    $('#search-feedback').hidden = true;
+  }
+
+  function highlightOption(index) {
+    const options = [...$('#suggestions').querySelectorAll('[role="option"]')];
+    if (!options.length) return;
+    activeOption = (index + options.length) % options.length;
+    for (const [i, option] of options.entries()) {
+      option.setAttribute('aria-selected', String(i === activeOption));
+      option.classList.toggle('highlighted', i === activeOption);
+    }
+    $('#search').setAttribute('aria-activedescendant', options[activeOption].id);
+    options[activeOption].scrollIntoView({block: 'nearest'});
   }
 
   function showSuggestions() {
     const list = $('#suggestions');
     const search = $('#search').value;
     const {total, visible} = matches(search);
+    const feedback = $('#search-feedback');
     $('#clear-search').hidden = !search;
+    $('#search').removeAttribute('aria-activedescendant');
+    activeOption = -1;
     if (!search.trim()) {
       closeSuggestions();
       return;
     }
-    list.innerHTML = visible.length ? visible.map(athlete => `
-      <button type="button" class="suggestion" role="option" data-id="${esc(athlete.id)}">
+    list.innerHTML = visible.map((athlete, index) => `
+      <div id="search-option-${index}" class="suggestion" role="option" aria-selected="false" data-id="${esc(athlete.id)}">
         <span class="suggestion-avatar" aria-hidden="true">${esc((athlete.last || '?').slice(0, 1) + (athlete.first || '?').slice(0, 1))}</span>
         <span class="suggestion-text"><strong>${esc(name(athlete))}</strong>
         <small>${esc(details(athlete))}</small></span>
-      </button>`).join('') + (total > visible.length
-        ? `<div class="suggestion-more">Ещё ${total - visible.length}. Уточните фамилию или имя.</div>` : '')
-      : '<div class="no-match">Нет совпадений. Попробуйте другую часть имени или название команды.</div>';
-    list.hidden = false;
-    $('#search').setAttribute('aria-expanded', 'true');
+      </div>`).join('');
+    list.hidden = !visible.length;
+    $('#search').setAttribute('aria-expanded', String(Boolean(visible.length)));
+    feedback.hidden = Boolean(visible.length && total <= visible.length);
+    feedback.textContent = !visible.length
+      ? 'Совпадений нет. Попробуйте другую часть имени или название команды.' + (chosen ? ' Ранее выбранный спортсмен не изменился.' : '')
+      : total > visible.length ? `Найдено ${total}. Показаны первые ${visible.length} — уточните запрос.` : '';
   }
 
   function setTab(tab) {
@@ -177,16 +203,18 @@
   function renderRace(race) {
     const completed = Boolean(race.result || race.status);
     const status = race.status
-      ? `<span class="state upcoming">${esc(statusLabels[race.status] || race.status)}</span>`
-      : completed ? '<span class="state">РЕЗУЛЬТАТ</span>'
-        : '<span class="state upcoming">В ПРОГРАММЕ</span>';
+      ? `<strong class="status-text">${esc(statusLabels[race.status] || race.status)}</strong>`
+      : completed ? '<span class="state">Результат</span>'
+        : '<span class="state upcoming">Результат не опубликован</span>';
     return `<article class="race">
-      <div class="race-clock"><strong>${esc(race.time || '—:—')}</strong><small>${esc(timeLabels[race.timeType] || timeLabels.unknown)}</small></div>
-      <div class="race-name"><small>ДИСТАНЦИЯ № ${esc(race.num)}</small><h3>${esc(race.name)}</h3>
+      <div class="race-name"><small>Дистанция № ${esc(race.num)}</small><h3>${esc(race.name)}</h3>
         <div class="race-pills"><span>${race.heat != null ? `Заплыв ${esc(race.heat)}` : 'Заплыв не назначен'}</span><span>${race.lane != null ? `Дорожка ${esc(race.lane)}` : 'Дорожка не назначена'}</span>${race.team ? `<span>${esc(race.team)}</span>` : ''}</div>
+        <div class="race-clock"><strong class="${race.timeType === 'heat' ? '' : 'fallback-time'}">${esc(displayTime(race))}</strong><small>${esc(timeLabels[race.timeType] || timeLabels.unknown)}</small></div>
       </div>
-      <div class="race-result">${status}${race.result ? `<strong>${esc(race.result)}</strong>` : ''}
-        ${(race.places || []).map(place => `<small>${esc(place.place)} место${place.category ? ' · ' + esc(place.category) : ''}</small>`).join('')}</div>
+      <div class="race-result">${race.result ? `<strong>${esc(race.result)}</strong>${race.status ? status : ''}` : status}
+        ${(race.places || []).map(place => `<small>${esc(place.place)} место${place.category ? ' · ' + esc(place.category) : ''}</small>`).join('')}
+        <button type="button" class="race-program-link" data-program-event="${esc(race.eventId)}" data-program-heat="${esc(race.heatId)}">В программе</button>
+      </div>
     </article>`;
   }
 
@@ -195,34 +223,35 @@
     const container = $('#athlete-content');
     if (!athlete) {
       container.innerHTML = chosen
-        ? '<div class="surface empty-view"><h2>Спортсмен пока не найден</h2><p>В последних данных соревнования его нет. Поиск и выбранная ссылка сохранены.</p></div>'
-        : '<div class="surface empty-view"><h2>Найдите спортсмена</h2><p>Введите фамилию или имя выше, затем выберите спортсмена из списка.</p></div>';
+        ? '<p class="empty-view">Выбранного спортсмена нет в последнем обновлении. Можно найти другого выше.</p>'
+        : '<p class="empty-view">Выберите спортсмена в поиске — здесь появятся его старты.</p>';
       return;
     }
     const races = (model.startsByAthlete.get(chosen) || []).map(raceView).sort((a, b) =>
       a.date.localeCompare(b.date) || a.sessionNum - b.sessionNum || a.num - b.num || (a.heat ?? 0) - (b.heat ?? 0));
     const completed = races.filter(race => race.result || race.status).length;
     const next = races.find(race => !race.result && !race.status);
-    const first = next ? `<section class="next-start" aria-label="Первый старт без опубликованного результата">
+    const first = next ? `<section class="next-start" aria-labelledby="next-heading">
       <div class="next-start-head"><span class="next-label">Первый старт без результата</span><span class="next-day">${esc(next.day)}</span></div>
       <div class="next-start-body">
-        <div class="next-time"><strong>${esc(next.time || '—:—')}</strong><span>${esc(timeLabels[next.timeType] || timeLabels.unknown)}</span></div>
-        <div class="next-details"><h3>${esc(next.name)}</h3>
+        <div class="next-details"><h3 id="next-heading">${esc(next.name)}</h3>
           <div class="next-meta"><span>Дистанция № ${esc(next.num)}</span><span>${next.heat != null ? `Заплыв ${esc(next.heat)}` : 'Заплыв уточняется'}</span><span>${next.lane != null ? `Дорожка ${esc(next.lane)}` : 'Дорожка уточняется'}</span></div>
         </div>
+        <div class="next-time"><strong class="${next.timeType === 'heat' ? '' : 'fallback-time'}">${esc(displayTime(next))}</strong><span>${esc(timeLabels[next.timeType] || timeLabels.unknown)}</span></div>
       </div>
-      <p class="next-hint">${next.timeType === 'heat' ? 'Организатор указал время заплыва.' : 'Точное время заплыва не указано. Данные могут измениться при обновлении протокола.'}</p>
-    </section>` : '<div class="all-complete">Все старты имеют опубликованные результаты или статусы.</div>';
-    const days = [...new Set(races.map(race => race.day))];
+      <button type="button" class="next-program-link" data-program-event="${esc(next.eventId)}" data-program-heat="${esc(next.heatId)}">${next.heatId ? 'Открыть заплыв в программе' : 'Открыть дистанцию в программе'} <span aria-hidden="true">→</span></button>
+    </section>` : '';
+    const otherRaces = next ? races.filter(race => race !== next) : races;
+    const days = [...new Set(otherRaces.map(race => race.day))];
 
     container.innerHTML = `<section class="surface profile-card">
-      <div><h2>${esc(name(athlete))}</h2><p>${esc(details(athlete))}</p></div>
-      <div class="profile-actions"><div><strong>${races.length} <span>старт${races.length % 10 === 1 && races.length % 100 !== 11 ? '' : races.length % 10 >= 2 && races.length % 10 <= 4 && !(races.length % 100 >= 12 && races.length % 100 <= 14) ? 'а' : 'ов'}</span></strong><small>${completed} с результатом или статусом</small></div>
+      <div class="profile-identity"><h2 id="chosen-name" tabindex="-1">${esc(name(athlete))}</h2><p>${esc(details(athlete))}</p><small>${races.length} ${countLabel(races.length, 'старт', 'старта', 'стартов')} · ${completed} с результатом или статусом</small></div>
+      <div class="profile-actions"><button id="change-athlete" type="button" class="profile-button">Другой спортсмен</button>
         <button id="copy-athlete" type="button" class="copy-button">Скопировать ссылку</button></div>
-    </section>${races.length ? first : '<div class="all-complete">У спортсмена пока нет индивидуальных стартов.</div>'}
-    <div class="starts-title"><h2 class="section-title">Все заплывы</h2><span>${races.length} в расписании</span></div>
+    </section>${races.length ? first : '<p class="empty-view">Старты пока не указаны.</p>'}
+    ${otherRaces.length ? `<div class="starts-title"><h2 class="section-title">${next ? 'Остальные старты и результаты' : 'Старты и результаты'}</h2><span>${otherRaces.length}</span></div>` : ''}
     ${days.map(day => {
-      const rows = races.filter(race => race.day === day);
+      const rows = otherRaces.filter(race => race.day === day);
       return `<div class="day-divider">${esc(day)} <span></span><small>${rows.length} стартов</small></div><div class="races">${rows.map(renderRace).join('')}</div>`;
     }).join('')}`;
 
@@ -276,7 +305,7 @@
         heat.time || '',
         stageLabel(heat.status),
       ].filter(Boolean) : [];
-      return `<section class="program-heat">
+      return `<section class="program-heat" data-heat-id="${esc(heat?.id)}" tabindex="-1">
         <div class="program-heat-heading">
           <strong>${heat ? `Заплыв ${esc(heat.num)}` : 'Без распределения по заплывам'}</strong>
           ${info.length ? `<span>${esc(info.join(' · '))}</span>` : ''}
@@ -323,6 +352,7 @@
     const heats = model.heatsByEvent.get(event.id) || [];
     const counts = model.eventCounts.get(event.id);
     const expanded = expandedEvents.has(event.id);
+    const timeType = event.time ? 'event' : session.time ? 'session' : 'unknown';
     const stats = [
       event.gender,
       heats.length ? `${heats.length} ${countLabel(heats.length, 'заплыв', 'заплыва', 'заплывов')}` : '',
@@ -335,7 +365,7 @@
     return `<div class="program-entry">
       <button type="button" class="program-row program-toggle" data-event="${esc(event.id)}"
         aria-expanded="${expanded}" aria-controls="program-event-${index}">
-        <time>${esc(event.time || session.time || '—:—')}</time>
+        <span class="program-time"><strong>${esc(displayTime({time: event.time || session.time, timeType}))}</strong><small>${esc(timeType === 'event' ? 'начало дистанции' : timeType === 'session' ? 'начало сессии' : 'нет времени')}</small></span>
         <span class="program-num">№ ${esc(event.num)}</span>
         <span class="program-main"><strong>${esc(eventTitle(event))}</strong>
           <small>${esc(stats.join(' · '))}</small></span>
@@ -370,9 +400,9 @@
     })).filter(group => group.events.length);
     let counter = 0;
     const program = sections.map(({session, events}) => `
-      <h2 class="program-date">${esc(session.day)}</h2>
+      <h2 class="program-date">${esc(session.day)} · Сессия ${esc(session.num)}${session.time ? ' · ' + esc(session.time) : ''}</h2>
       <div class="program-day">${events.map(event => programEventRow(event, session, counter++)).join('')}</div>`).join('') ||
-      '<div class="surface empty-view">Программа не указана в файле.</div>';
+      '<div class="surface empty-view">Программа пока не опубликована.</div>';
     const standings = (model.snapshot.standings || []).filter(standing => standing.rows?.length);
     const standingsHtml = standings.length ? `<section class="program-extra-section">
       <h2 class="program-date">Зачёты</h2><div class="program-day">
@@ -432,6 +462,22 @@
     closeSuggestions();
     setTab('athlete');
     renderAthlete();
+    $('#selection-status').textContent = `Открыты старты спортсмена: ${name(athlete)}.`;
+  }
+
+  function openProgramEvent(id, heatId) {
+    setTab('program');
+    const row = [...$('#program-view').querySelectorAll('.program-toggle')]
+      .find(button => button.dataset.event === id);
+    if (!row) {
+      $('#tab-program').focus();
+      return;
+    }
+    if (row.getAttribute('aria-expanded') !== 'true') row.click();
+    const target = heatId ? [...row.nextElementSibling.querySelectorAll('.program-heat')]
+      .find(heat => heat.dataset.heatId === heatId) || row : row;
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: 'center', behavior: 'instant'});
   }
 
   function updateMeet(info, source, updatedAt) {
@@ -440,18 +486,13 @@
     $('#meet-intro-date').textContent = meet.date || '';
     $('#meet-intro-city').textContent = meet.city || '';
     $('#meet-intro-city').hidden = !meet.city;
-    $('#meet-intro-city-sep').hidden = !meet.city;
-    $('#meet-panel-name').textContent = meet.name;
-    $('#meet-panel-city-row').hidden = !meet.city;
-    $('#meet-panel-city').textContent = meet.city || '';
-    $('#meet-panel-date').textContent = meet.date || '';
     $('#meet-panel-pool').textContent = meet.pool || '';
     $('.search-count').textContent = `${info.athletes.length} участников`;
     document.title = `Мой старт — ${meet.name} | SwimTab`;
     $('meta[name="description"]').content = `Старты, заплывы, дорожки и результаты спортсменов — ${meet.name}`;
     const time = new Date(updatedAt);
-    const stamp = Number.isNaN(time.getTime()) ? '' : ` · ${time.toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'})}`;
-    $('#data-status').textContent = `По данным организатора · ${source === 'live-info' ? 'Live Info' : 'LENEX'}${stamp}`;
+    const stamp = Number.isNaN(time.getTime()) ? '' : time.toLocaleString('ru-RU', {day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'});
+    $('#data-status').textContent = stamp ? `Данные обновлены: ${stamp}` : 'По данным организатора';
   }
 
   function refreshSnapshot(next) {
@@ -474,6 +515,9 @@
     model = next;
     if (model.athleteById.has(chosen)) chosenPerson = model.athleteById.get(chosen);
     renderAthlete();
+    if (chosen) $('#selection-status').textContent = model.athleteById.has(chosen)
+      ? 'Данные выбранного спортсмена обновлены.'
+      : 'Выбранного спортсмена нет в новых данных. Выберите другого в поиске.';
     const programOpen = !$('#program-view').hidden;
     $('#program-view').replaceChildren();
     if (programOpen) renderProgram();
@@ -518,9 +562,19 @@
     });
   }
 
-  // The profile card is replaced on each update, so handle its button here,
-  // once, rather than adding new listeners to each rendered card.
+  // The profile and schedule DOM are replaced by live revisions. Delegate their
+  // controls once instead of attaching listeners to short-lived elements.
   $('#athlete-content').addEventListener('click', async event => {
+    const jump = event.target.closest('[data-program-event]');
+    if (jump) {
+      openProgramEvent(jump.dataset.programEvent, jump.dataset.programHeat);
+      return;
+    }
+    if (event.target.closest('#change-athlete')) {
+      $('#search').focus();
+      $('#search').select();
+      return;
+    }
     const button = event.target.closest('#copy-athlete');
     if (!button) return;
     try {
@@ -532,33 +586,38 @@
   });
 
   $('#search').addEventListener('input', showSuggestions);
-  $('#search').addEventListener('focus', showSuggestions);
+  $('#search').addEventListener('focus', () => {
+    const person = model.athleteById.get(chosen);
+    if (person && $('#search').value === name(person)) $('#search').select();
+    showSuggestions();
+  });
   $('#search').addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeSuggestions();
-    if (event.key === 'Enter') {
-      const first = matches($('#search').value).visible[0];
-      if (first) { event.preventDefault(); choose(first.id); }
+    if (event.key === 'Escape') {
+      if (!$('#suggestions').hidden) {
+        event.preventDefault();
+        closeSuggestions();
+      }
     }
-    if (event.key === 'ArrowDown') {
-      const first = $('#suggestions button[data-id]');
-      if (first) { event.preventDefault(); first.focus(); }
+    if (event.key === 'Enter') {
+      const options = $('#suggestions').querySelectorAll('[role="option"]');
+      const selected = options[activeOption >= 0 ? activeOption : 0];
+      if (selected && !$('#suggestions').hidden) {
+        event.preventDefault();
+        choose(selected.dataset.id);
+        $('#chosen-name')?.focus({preventScroll: true});
+      }
+    }
+    if (['ArrowDown', 'ArrowUp'].includes(event.key) && !$('#suggestions').hidden) {
+      event.preventDefault();
+      const options = $('#suggestions').querySelectorAll('[role="option"]');
+      highlightOption(activeOption < 0
+        ? event.key === 'ArrowDown' ? 0 : options.length - 1
+        : activeOption + (event.key === 'ArrowDown' ? 1 : -1));
     }
   });
   $('#suggestions').addEventListener('click', event => {
-    const button = event.target.closest('button[data-id]');
-    if (button) choose(button.dataset.id);
-  });
-  $('#suggestions').addEventListener('keydown', event => {
-    const options = [...$('#suggestions').querySelectorAll('button[data-id]')];
-    const current = options.indexOf(document.activeElement);
-    if (event.key === 'Escape') { event.preventDefault(); closeSuggestions(); $('#search').focus(); }
-    if (event.key === 'Enter' && current >= 0) { event.preventDefault(); choose(options[current].dataset.id); }
-    if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
-      event.preventDefault();
-      const next = options[current + (event.key === 'ArrowDown' ? 1 : -1)];
-      if (next) next.focus();
-      else if (event.key === 'ArrowUp' && current === 0) $('#search').focus();
-    }
+    const option = event.target.closest('[role="option"][data-id]');
+    if (option) choose(option.dataset.id);
   });
   $('#clear-search').addEventListener('click', () => {
     $('#search').value = '';

@@ -7,7 +7,7 @@ const chrome = process.env.CHROME_PATH || (process.platform === 'win32'
   ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
   : undefined)
 const browser = await chromium.launch({ headless: true, ...(chrome ? { executablePath: chrome } : {}) })
-const page = await browser.newPage()
+const page = await browser.newPage({ viewport: { width: 420, height: 900 } })
 const issues = []
 const publication = {
   id: '2026/GNP/01', year: 2026, series: 'GNP', code: '01', title: 'Кубок Водный',
@@ -15,14 +15,14 @@ const publication = {
 }
 let checks = 0, publications = 0
 const summary = () => ({
-  name: checks === 3 ? 'Другие соревнования' : publication.title, city: 'Казань',
+  name: checks === 4 ? 'Другие соревнования' : publication.title, city: 'Казань',
   dates: '25.12.2026', athletes: 2, races: checks, events: 2,
   results: 0, result_records: 0, relay_starts: 0, heat_times: 1, warnings: [],
 })
 try {
   page.on('pageerror', error => issues.push(error.message))
   await page.addInitScript(() => {
-    window.testExport = new File(['version 1'], 'test.lef', { lastModified: 1 })
+    window.testExport = new File(['version 2'], 'test.lef', { lastModified: 2 })
     window.showOpenFilePicker = async () => [{ getFile: async () => window.testExport }]
   })
   await page.route('**/api/**', async route => {
@@ -32,7 +32,7 @@ try {
     if (path === '/api/auth/me') response = { user: { id: 'test', username: 'test', role: 'admin' }, csrf_token: 'test-csrf' }
     else if (path === '/api/publications') response = { competitions: [publication] }
     else if (path === '/api/files') response = { files: [{ name: 'index.html', path: publication.url }] }
-    else if (path === '/api/athletes/status') response = { published: publications > 0, url: publication.url.replace('index.html', 'athletes.html') }
+    else if (path === '/api/athletes/status') response = { published: publications > 0, url: publication.url.replace('index.html', 'athletes.html'), source: publications ? 'lenex' : null, updated_at: publications ? '2026-12-25T10:00:00Z' : null, live_connected: false }
     else if (path === '/api/athletes/check') {
       const body = request.postDataJSON()
       assert.equal(body.publication_id, publication.id)
@@ -50,25 +50,40 @@ try {
   await page.clock.install()
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
   await page.getByRole('tab', { name: 'Мой старт' }).click()
+  await page.getByText('Страница ещё не опубликована').waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Опубликовать страницу' }).count(), 0)
+  await page.getByLabel('Выбрать файл LENEX').setInputFiles({ name: 'first.lef', mimeType: 'application/xml', buffer: Buffer.from('version 1') })
+  await page.getByText('25.12.2026 · Казань').waitFor()
+  assert.equal(publications, 0, 'Choosing file only previews')
+  await page.getByRole('button', { name: 'Опубликовать страницу' }).click()
+  await page.getByText('Данные успешно опубликованы.').waitFor()
+  await page.getByText('Текущий источник:').waitFor()
+  assert.equal(publications, 1)
+  assert.equal(await page.getByRole('link', { name: 'Открыть', exact: true }).count(), 1)
+  await page.getByText('Автообновление файла (по желанию)', { exact: true }).click()
   await page.getByRole('button', { name: 'Выбрать файл для автообновления' }).click()
   await page.getByText('25.12.2026 · Казань').waitFor()
-  await page.getByRole('button', { name: 'Опубликовать страницу' }).click()
+  await page.getByRole('button', { name: 'Обновить страницу', exact: true }).click()
   await page.getByRole('button', { name: 'Включить автообновление' }).click()
-  assert.equal(checks, 1)
-  assert.equal(publications, 1)
-  await page.clock.runFor(21000)
-  assert.equal(checks, 1, 'Unchanged export must not be reuploaded')
-  await page.evaluate(() => { window.testExport = new File(['version 2'], 'test.lef', { lastModified: 2 }) })
-  await page.clock.runFor(21000)
-  await page.getByText('Страница автоматически обновлена. Продолжаем следить за файлом.').waitFor()
+  assert.equal(checks, 2)
   assert.equal(publications, 2)
+  page.once('dialog', dialog => dialog.dismiss())
+  await page.getByRole('button', { name: /Непрерывно Live Info/ }).click()
+  assert.equal(await page.getByRole('button', { name: /Из файла LENEX/ }).getAttribute('aria-pressed'), 'true')
+  await page.clock.runFor(21000)
+  assert.equal(checks, 2, 'Unchanged export must not be reuploaded')
   await page.evaluate(() => { window.testExport = new File(['version 3'], 'test.lef', { lastModified: 3 }) })
   await page.clock.runFor(21000)
+  await page.getByText('Страница автоматически обновлена. Продолжаем следить за файлом.').waitFor()
+  assert.equal(publications, 3)
+  await page.evaluate(() => { window.testExport = new File(['version 4'], 'test.lef', { lastModified: 4 }) })
+  await page.clock.runFor(21000)
   await page.getByText(/Автообновление остановлено: Название соревнования/).waitFor()
-  assert.equal(checks, 3)
-  assert.equal(publications, 2, 'Changed competition must never be published')
+  assert.equal(checks, 4)
+  assert.equal(publications, 3, 'Changed competition must never be published')
+  assert.ok(await page.locator('.athlete-maker').evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Narrow panel must not overflow')
   assert.deepEqual(issues, [])
-  console.log('Panel: single upload, reviewed publication, changed export, unchanged export, wrong competition rejected')
+  console.log('Panel: first manual upload, reviewed publication, update from watched file, cancelled source switch, changed/unchanged export, wrong competition rejected, narrow layout')
 } finally {
   await browser.close()
 }

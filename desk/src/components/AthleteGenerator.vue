@@ -52,11 +52,15 @@ const liveToken = ref('')
 const tokenCopied = ref(false)
 const liveBusy = ref(false)
 const liveError = ref('')
+const statusError = ref('')
+const now = ref(Date.now())
+const copiedDetail = ref('')
 const syncUrl = 'https://panel.swimtab.ru/api/athletes/live/sync'
 const controlsBusy = computed(() => busy.value || liveBusy.value || loadingStatus.value)
 let generation = 0
 let statusTimer: ReturnType<typeof setInterval> | undefined
 let statusPolling = false
+let statusRequest = 0
 type FilePicker = (options: { multiple: boolean; types: { description: string; accept: Record<string, string[]> }[] }) => Promise<FileSystemFileHandle[]>
 const filePicker = (window as Window & { showOpenFilePicker?: FilePicker }).showOpenFilePicker
 const fileHandle = shallowRef<FileSystemFileHandle | null>(null)
@@ -78,6 +82,17 @@ function stopWatching(message = ''): void {
 
 const validPreview = computed(() => Boolean(summary.value && reviewId.value))
 const pageUrl = computed(() => 'https://swimtab.ru/' + props.publication.id.split('/').map(encodeURIComponent).join('/') + '/athletes.html')
+const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.0/SwimTab-Sync.exe'
+const agentUrl = 'http://127.0.0.1:18765/'
+const contactTime = computed(() => publishTimeText(status.value?.live_last_seen_at ?? null))
+const liveState = computed(() => {
+  const s = status.value
+  if (!s || statusError.value) return 'Связь с агентом не проверена'
+  if (!s.live_connected) return 'Live Info не подключён'
+  if (!s.live_bound || !contactTime.value) return 'Ключ создан · ждём первую передачу'
+  const age = now.value - Date.parse(s.live_last_seen_at!)
+  return age >= 0 && age <= 120000 ? 'Недавно получен сигнал агента' : 'Давно не было сигнала агента'
+})
 
 function reset(): void {
   generation++
@@ -101,44 +116,54 @@ function reset(): void {
   tokenCopied.value = false
   liveBusy.value = false
   liveError.value = ''
+  statusError.value = ''
+  copiedDetail.value = ''
   if (fileInput.value) fileInput.value.value = ''
 }
 
 async function loadStatus(restoreName = false): Promise<void> {
   if (props.demo) return
   const sequence = generation
+  const request = ++statusRequest
   loadingStatus.value = true
   try {
     const result = await api<Status>('/athletes/status?publication_id=' + encodeURIComponent(props.publication.id))
-    if (sequence === generation) {
+    if (sequence === generation && request === statusRequest) {
       status.value = result
+      statusError.value = ''
+      now.value = Date.now()
       existing.value = result.published
-      if (restoreName) expectedName.value = result.live_expected_name ?? props.publication.title
+      if (restoreName) {
+        expectedName.value = result.live_expected_name ?? props.publication.title
+        source.value = result.live_connected || result.source === 'live-info' ? 'live-info' : 'lenex'
+      }
       if (result.live_connected === false) liveToken.value = ''
     }
   } catch (error) {
-    if (sequence === generation) {
-      status.value = null
-      if (source.value === 'live-info') liveError.value = errorText(error)
-      else apiError.value = errorText(error)
+    if (sequence === generation && request === statusRequest) {
+      statusError.value = errorText(error)
     }
   } finally {
-    if (sequence === generation) loadingStatus.value = false
+    if (sequence === generation && request === statusRequest) loadingStatus.value = false
   }
 }
 
 async function refreshLiveStatus(): Promise<void> {
-  if (props.demo || source.value !== 'live-info' || controlsBusy.value || statusPolling || document.hidden) return
+  now.value = Date.now()
+  if (props.demo || controlsBusy.value || statusPolling || document.hidden) return
   const sequence = generation
+  const request = ++statusRequest
   statusPolling = true
   try {
     const result = await api<Status>('/athletes/status?publication_id=' + encodeURIComponent(props.publication.id))
-    if (sequence !== generation || source.value !== 'live-info' || controlsBusy.value) return
+    if (sequence !== generation || request !== statusRequest || controlsBusy.value) return
     status.value = result
+    statusError.value = ''
     existing.value = result.published
     if (!result.live_connected) liveToken.value = ''
+    if (watchingFile.value && (result.live_connected || result.source === 'live-info')) stopWatching('Автообновление остановлено: источник публикации изменился.')
   } catch {
-    // Do not discard the current form or one-time token on a transient outage.
+    if (sequence === generation && request === statusRequest && !controlsBusy.value) statusError.value = 'Не удалось обновить состояние. Последние данные могут быть устаревшими.'
   } finally { statusPolling = false }
 }
 
@@ -151,22 +176,25 @@ onUnmounted(() => { generation++; stopWatching(); if (statusTimer !== undefined)
 
 function chooseSource(next: Source): void {
   if (controlsBusy.value || source.value === next) return
+  if (watchingFile.value && !window.confirm('Переключение остановит автообновление файла. Продолжить?')) return
   stopWatching()
-  liveToken.value = ''
-  tokenCopied.value = false
   source.value = next
-  if (next === 'live-info') void loadStatus(true)
 }
 
 async function createLiveToken(): Promise<void> {
-  if (props.demo || controlsBusy.value || !expectedName.value.trim()) return
+  if (props.demo || controlsBusy.value || !expectedName.value.trim() || !status.value || statusError.value) return
   const sequence = generation
   const publicationId = props.publication.id
   liveBusy.value = true
   liveError.value = ''
-  liveToken.value = ''
-  tokenCopied.value = false
   try {
+    const currentStatus = await api<Status>('/athletes/status?publication_id=' + encodeURIComponent(publicationId))
+    if (sequence !== generation || props.publication.id !== publicationId) return
+    status.value = currentStatus
+    existing.value = currentStatus.published
+    if (currentStatus.live_connected && !window.confirm('Заменить ключ? Старый ключ перестанет работать, агент нужно подключить заново.')) return
+    liveToken.value = ''
+    tokenCopied.value = false
     const result = await api<LiveToken>('/athletes/live/token', 'POST', {
       publication_id: publicationId, expected_name: expectedName.value.trim(),
     })
@@ -178,7 +206,7 @@ async function createLiveToken(): Promise<void> {
   } catch (error) {
     if (sequence === generation) {
       liveError.value = errorText(error)
-      status.value = null
+      statusError.value = 'Не удалось подтвердить состояние подключения. Обновите состояние.'
     }
   } finally {
     if (sequence === generation) liveBusy.value = false
@@ -186,7 +214,8 @@ async function createLiveToken(): Promise<void> {
 }
 
 async function revokeLiveToken(): Promise<void> {
-  if (props.demo || controlsBusy.value) return
+  if (props.demo || controlsBusy.value || !status.value?.live_connected || statusError.value) return
+  if (!window.confirm('Отключить Live Info? Новые данные перестанут поступать, опубликованная страница останется доступной.')) return
   const sequence = generation
   liveBusy.value = true
   liveError.value = ''
@@ -200,7 +229,7 @@ async function revokeLiveToken(): Promise<void> {
   } catch (error) {
     if (sequence === generation) {
       liveError.value = errorText(error)
-      status.value = null
+      statusError.value = 'Не удалось подтвердить отключение. Обновите состояние.'
     }
   } finally {
     if (sequence === generation) liveBusy.value = false
@@ -215,6 +244,16 @@ async function copyToken(): Promise<void> {
     if (sequence === generation && liveToken.value === token) tokenCopied.value = true
   } catch {
     if (sequence === generation) liveError.value = 'Не удалось скопировать автоматически. Выделите токен и скопируйте вручную.'
+  }
+}
+
+async function copyDetail(label: string, value: string): Promise<void> {
+  const sequence = generation
+  try {
+    await navigator.clipboard.writeText(value)
+    if (sequence === generation) copiedDetail.value = label
+  } catch {
+    if (sequence === generation) copiedDetail.value = 'Не удалось скопировать. Выделите текст вручную.'
   }
 }
 
@@ -306,8 +345,13 @@ async function publish(): Promise<void> {
   const publicationId = props.publication.id
   busy.value = true
   apiError.value = ''
-  saved.value = false
   try {
+    const currentStatus = await api<Status>('/athletes/status?publication_id=' + encodeURIComponent(publicationId))
+    if (sequence !== generation || props.publication.id !== publicationId) return
+    status.value = currentStatus
+    statusError.value = ''
+    if (currentStatus.live_connected && !window.confirm('Публикация из файла отключит Live Info и его ключ. Перейти на файл?')) return
+    saved.value = false
     const response = await api<Published>('/athletes/publish', 'POST', {
       publication_id: publicationId, review_id: reviewId.value,
     })
@@ -329,7 +373,11 @@ function toggleWatching(): void {
     stopWatching('Автообновление остановлено.')
     return
   }
-  if (!fileHandle.value || !saved.value || !publishedSignature || busy.value) return
+  if (!fileHandle.value || !saved.value || !publishedSignature || controlsBusy.value) return
+  if (statusError.value || status.value?.live_connected || status.value?.source === 'live-info') {
+    watchMessage.value = 'Сначала проверьте состояние публикации и выберите обновление из файла.'
+    return
+  }
   watchingFile.value = true
   watchMessage.value = 'Следим за файлом, пока открыта карточка соревнования.'
   watchTimer = setInterval(() => { void pollFile() }, 10000)
@@ -363,6 +411,9 @@ async function pollFile(): Promise<void> {
       throw new Error('Название соревнования в файле изменилось. Нужна ручная проверка.')
     }
     if (signature(await handle.getFile()) !== nextSignature || !current()) return
+    const currentStatus = await api<Status>('/athletes/status?publication_id=' + encodeURIComponent(publicationId))
+    if (!current()) return
+    if (currentStatus.live_connected || currentStatus.source === 'live-info') throw new Error('Включён Live Info. Выберите способ публикации вручную.')
     const published = await api<Published>('/athletes/publish', 'POST', {
       publication_id: publicationId, review_id: result.review_id,
     })
@@ -390,167 +441,215 @@ async function pollFile(): Promise<void> {
 <template>
   <div class="athlete-maker">
     <div class="maker-intro">
-      <h3>Настроить «Мой старт»</h3>
-      <p>Поиск спортсменов, расписание заплывов и результаты рядом с протоколами.</p>
-      <div v-if="existing" class="maker-current"><IconCircleCheck :size="16" aria-hidden="true" /> Страница опубликована. <a :href="pageUrl" target="_blank" rel="noopener noreferrer">Открыть <IconArrowUpRight :size="14" /></a></div>
-      <p v-else-if="loadingStatus" class="maker-muted">Проверяем наличие страницы…</p>
-      <p v-if="status?.source" class="maker-muted">Источник страницы: {{ status.source === 'lenex' ? 'LENEX' : 'Live Info' }}<span v-if="publishTimeText(status.updated_at)"> · {{ publishTimeText(status.updated_at) }}</span></p>
+      <h3>«Мой старт»</h3>
+      <p>Личная страница спортсмена с заплывами и результатами.</p>
     </div>
 
+    <section class="maker-status" aria-label="Состояние публикации">
+      <div class="maker-status-top">
+        <strong><IconCircleCheck v-if="existing" :size="17" aria-hidden="true" />{{ existing ? 'Страница опубликована' : loadingStatus ? 'Проверяем состояние…' : demo ? 'Демонстрация' : status ? 'Страница ещё не опубликована' : 'Состояние неизвестно' }}</strong>
+        <a v-if="existing" :href="pageUrl" target="_blank" rel="noopener noreferrer">Открыть <IconArrowUpRight :size="14" /></a>
+      </div>
+      <p v-if="status?.source" class="maker-status-line">Текущий источник: <b>{{ status.source === 'lenex' ? 'Файл (LENEX)' : 'Live Info' }}</b></p>
+      <p v-if="publishTimeText(status?.updated_at)" class="maker-status-line">Последнее обновление: {{ publishTimeText(status?.updated_at) }}</p>
+      <div v-if="status?.live_connected || status?.source === 'live-info' || source === 'live-info'" class="maker-contact">
+        <strong>{{ liveState }}</strong>
+        <p v-if="contactTime">Последний сигнал: {{ contactTime }}. Это время связи с сервером, а не гарантия, что агент ещё запущен.</p>
+        <p v-else-if="status?.live_connected">После запуска агента здесь появится время первой передачи.</p>
+        <p v-else-if="status?.source === 'live-info'">Последние опубликованные данные остаются доступны.</p>
+      </div>
+      <p v-if="watchingFile" class="maker-status-line">Автообновление файла включено в этой вкладке.</p>
+      <p v-if="statusError" class="maker-error" role="alert">{{ statusError }}</p>
+      <button v-if="!demo" type="button" class="maker-watch-button maker-refresh" :disabled="controlsBusy" @click="loadStatus()">Обновить состояние</button>
+    </section>
+
+    <div class="maker-method-heading"><h4>Как обновлять страницу?</h4><p>Выбор способа сам по себе ничего не публикует.</p></div>
     <div class="maker-source" role="group" aria-label="Способ публикации">
       <button type="button" :aria-pressed="source === 'lenex'" :disabled="controlsBusy" @click="chooseSource('lenex')">
         <IconFileUpload :size="19" :stroke="1.7" aria-hidden="true" />
-        <span><strong>LENEX</strong><small>Из файла</small></span>
+        <strong>Из файла</strong><small>LENEX из Meet Manager</small>
       </button>
       <button type="button" :aria-pressed="source === 'live-info'" :disabled="controlsBusy" @click="chooseSource('live-info')">
         <IconBroadcast :size="19" :stroke="1.7" aria-hidden="true" />
-        <span><strong>Live Info</strong><small>Из Meet Manager</small></span>
+        <strong>Непрерывно</strong><small>Live Info из Meet Manager</small>
       </button>
     </div>
+    <p v-if="demo" class="maker-muted">В демонстрации нельзя отправлять данные или создавать ключи.</p>
 
     <template v-if="source === 'lenex'">
-    <section class="maker-step" aria-labelledby="maker-file-heading">
-      <div class="maker-step-header"><span class="maker-number">1</span><div><h4 id="maker-file-heading">Файл соревнования</h4><p>Экспорт LENEX из Splash Meet Manager.</p></div></div>
-      <label class="maker-upload" for="athletes-lenex-file">
-        <IconFileUpload :size="22" :stroke="1.7" aria-hidden="true" />
-        <span>{{ chosenFile?.name || 'Выбрать файл LENEX' }}</span>
-        <input id="athletes-lenex-file" ref="fileInput" type="file" accept=".lef,.lxf,.xml" :disabled="controlsBusy || demo" :aria-describedby="fileError ? 'maker-file-error' : 'maker-file-helper'" @change="selectFile" />
-      </label>
-      <small id="maker-file-helper" class="maker-hint">.lef, .lxf, .xml · до 15 МБ</small>
-      <button v-if="filePicker && !demo" type="button" class="maker-watch-button" :disabled="controlsBusy" @click="selectWatchedFile">Выбрать файл для автообновления</button>
-      <p v-if="busy && !summary" class="maker-muted" role="status">Читаем и проверяем файл…</p>
-      <p v-if="fileError" id="maker-file-error" class="maker-error" role="alert">{{ fileError }}</p>
-    </section>
+      <section class="maker-step" aria-labelledby="maker-file-heading">
+        <h4 id="maker-file-heading">{{ existing ? 'Загрузить новое состояние' : 'Выберите файл соревнования' }}</h4>
+        <p class="maker-muted maker-compact">Экспортируйте LENEX из Meet Manager. Перед публикацией покажем, что найдено в файле.</p>
+        <label class="maker-upload" for="athletes-lenex-file">
+          <IconFileUpload :size="21" :stroke="1.7" aria-hidden="true" />
+          <span>{{ chosenFile ? 'Выбрать другой файл' : 'Выбрать файл LENEX' }}</span>
+          <input id="athletes-lenex-file" ref="fileInput" type="file" accept=".lef,.lxf,.xml" :disabled="controlsBusy || demo" :aria-describedby="fileError ? 'maker-file-error' : 'maker-file-helper'" @change="selectFile" />
+        </label>
+        <p v-if="chosenFile" class="maker-filename">{{ chosenFile.name }}</p>
+        <small id="maker-file-helper" class="maker-hint">.lef, .lxf, .xml · до 15 МБ</small>
+        <p v-if="busy && !summary" class="maker-muted" role="status">Читаем и проверяем файл…</p>
+        <p v-if="fileError" id="maker-file-error" class="maker-error" role="alert">{{ fileError }}</p>
+      </section>
 
-    <section class="maker-step" aria-labelledby="maker-check-heading">
-      <div class="maker-step-header"><span class="maker-number">2</span><div><h4 id="maker-check-heading">Проверка</h4><p>Данные из выбранного файла.</p></div></div>
-      <p v-if="!summary" class="maker-empty">Выберите LENEX, чтобы проверить состав участников и программу.</p>
-      <template v-else>
+      <section v-if="summary" class="maker-step maker-review" aria-labelledby="maker-check-heading">
+        <h4 id="maker-check-heading">{{ saved ? 'Данные опубликованы' : 'Проверьте данные перед публикацией' }}</h4>
         <p class="maker-meet">{{ summary.name }}<small>{{ summary.dates }} · {{ summary.city }}</small></p>
-        <p v-if="publicationName && publicationName.trim() !== summary.name.trim()" class="maker-hint">Выбранная публикация: {{ publicationName }}. Сверьте название соревнования перед публикацией.</p>
+        <p v-if="publicationName && publicationName.trim() !== summary.name.trim()" class="maker-error">Выбранная публикация: {{ publicationName }}. Сверьте название соревнования перед публикацией.</p>
         <div class="maker-stats"><div><strong>{{ summary.athletes }}</strong><span>спортсменов</span></div><div><strong>{{ summary.races }}</strong><span>стартов</span></div><div><strong>{{ summary.events }}</strong><span>дистанций</span></div></div>
         <p class="maker-results">{{ summary.result_records }} записей результатов · {{ summary.heat_times }} стартов с точным временем заплыва<span v-if="summary.relay_starts"> · {{ summary.relay_starts }} эстафет</span></p>
         <ul v-if="summary.warnings.length" class="maker-warnings"><li v-for="warning in summary.warnings" :key="warning"><IconInfoCircle :size="15" aria-hidden="true" /> {{ warning }}</li></ul>
-      </template>
-    </section>
-
-    <section class="maker-step maker-last" aria-labelledby="maker-publish-heading">
-      <div class="maker-step-header"><span class="maker-number">3</span><div><h4 id="maker-publish-heading">Публикация</h4><p>Страница появится рядом с index.html.</p></div></div>
-      <div class="maker-address"><span>АДРЕС СТРАНИЦЫ</span><code>/{{ publication.id }}/athletes.html</code></div>
-      <p v-if="status?.live_connected" class="maker-hint">Публикация из LENEX отключит действующий токен Live Info.</p>
-      <button type="button" class="primary-button maker-publish" :disabled="!validPreview || controlsBusy || demo" @click="publish">{{ busy && summary ? 'Публикуем…' : existing ? 'Обновить страницу' : 'Опубликовать страницу' }}</button>
+        <template v-if="!saved">
+          <p v-if="status?.live_connected" class="maker-warning">Публикация из файла отключит Live Info. Следующие обновления — из файла.</p>
+          <button type="button" class="primary-button maker-publish" :disabled="!validPreview || controlsBusy || demo" @click="publish">{{ busy ? 'Публикуем…' : status?.live_connected ? 'Перейти на файл и обновить' : existing ? 'Обновить страницу' : 'Опубликовать страницу' }}</button>
+        </template>
+        <p v-else class="maker-success" role="status"><IconCircleCheck :size="17" aria-hidden="true" /> Данные успешно опубликованы.</p>
+      </section>
       <p v-if="apiError" class="maker-error" role="alert">{{ apiError }}</p>
-      <div v-if="saved" class="maker-success" role="status"><IconCircleCheck :size="17" aria-hidden="true" /> <div><strong>Страница опубликована</strong><a :href="pageUrl" target="_blank" rel="noopener noreferrer">Открыть «Мой старт» <IconArrowUpRight :size="14" /></a></div></div>
-      <button v-if="fileHandle && saved" type="button" class="maker-watch-button" :disabled="busy" @click="toggleWatching">{{ watchingFile ? 'Остановить автообновление' : 'Включить автообновление' }}</button>
-      <p v-if="watchMessage" class="maker-muted" role="status">{{ watchMessage }}</p>
-    </section>
+
+      <details v-if="filePicker && !demo" class="maker-details" :open="Boolean(fileHandle)">
+        <summary>Автообновление файла (по желанию)</summary>
+        <p class="maker-muted">Повторно экспортируйте LENEX в тот же файл. Браузер будет следить за ним только пока открыта карточка соревнования. Закрытие карточки или переход на Live Info остановит обновление.</p>
+        <button v-if="!fileHandle || !saved" type="button" class="maker-watch-button" :disabled="controlsBusy" @click="selectWatchedFile">Выбрать файл для автообновления</button>
+        <button v-if="fileHandle && saved" type="button" class="maker-watch-button" :disabled="controlsBusy" @click="toggleWatching">{{ watchingFile ? 'Остановить автообновление' : 'Включить автообновление' }}</button>
+        <p v-if="watchMessage" class="maker-muted" role="status">{{ watchMessage }}</p>
+      </details>
     </template>
 
     <template v-else>
-      <section class="maker-step" aria-labelledby="maker-live-heading">
-        <div class="maker-step-header"><span class="maker-number">1</span><div><h4 id="maker-live-heading">Соревнование в Meet Manager</h4><p>Укажите точное название, которое видит Live Info.</p></div></div>
-        <label class="maker-field" for="maker-live-name">Название соревнования</label>
-        <input id="maker-live-name" v-model="expectedName" class="maker-text-input" :disabled="controlsBusy || demo" autocomplete="off" />
-        <p class="maker-hint">Сервер проверяет соответствие соревнования по названию, датам и идентификатору источника, если он доступен. При смене турнира обновление остановится.</p>
-        <p v-if="status?.live_expected_name && status.live_expected_name !== expectedName" class="maker-hint">Текущий токен настроен на: {{ status.live_expected_name }}. Создайте новый токен, чтобы применить изменение.</p>
-      </section>
-      <section class="maker-step" aria-labelledby="maker-token-heading">
-        <div class="maker-step-header"><span class="maker-number">2</span><div><h4 id="maker-token-heading">Подключение</h4><p>Создайте токен для отправки данных из Live Info.</p></div></div>
-        <p v-if="status?.live_connected && status.live_last_seen_at" class="maker-muted">Последний сигнал агента: {{ publishTimeText(status.live_last_seen_at) }}. <span v-if="status.live_bound">Привязка подтверждена.</span></p>
-        <p v-else-if="status?.live_connected === true" class="maker-muted">Токен настроен. Это не подтверждает, что агент сейчас запущен.</p>
-        <p v-else-if="status?.live_connected === false" class="maker-muted">Токен не настроен.</p>
-        <p v-else-if="!demo" class="maker-muted">Состояние подключения пока неизвестно.</p>
-        <p class="maker-hint">При создании нового токена предыдущий перестанет действовать.</p>
-        <div class="maker-token-actions">
-          <button type="button" class="primary-button maker-publish" :disabled="controlsBusy || demo || !expectedName.trim()" @click="createLiveToken">{{ liveBusy ? 'Выполняем…' : status?.live_connected ? 'Создать новый токен' : 'Создать токен' }}</button>
-          <button v-if="status?.live_connected || liveToken || (!status && !demo)" type="button" class="maker-watch-button" :disabled="controlsBusy || demo" @click="revokeLiveToken">Отключить Live Info</button>
-        </div>
-        <div v-if="liveToken" class="maker-token">
-          <label class="maker-field" for="maker-live-token">Токен — показывается только сейчас</label>
-          <div class="maker-token-row">
-            <input id="maker-live-token" class="maker-text-input" :value="liveToken" readonly autocomplete="off" spellcheck="false" />
-            <button type="button" class="maker-copy" @click="copyToken">{{ tokenCopied ? 'Скопировано' : 'Копировать' }}</button>
+      <template v-if="!status?.live_connected || (liveToken && !status.live_bound)">
+        <section class="maker-step" aria-labelledby="maker-agent-heading">
+          <div class="maker-step-header"><span class="maker-number">1</span><div><h4 id="maker-agent-heading">Откройте SwimTab Sync</h4><p>На компьютере с Meet Manager запустите Live Info и программу SwimTab Sync. Нажмите «Обнаружить» и выберите это соревнование.</p></div></div>
+          <div v-if="!demo" class="maker-agent-links">
+            <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync для Windows <IconArrowUpRight :size="14" /></a>
+            <a :href="agentUrl" target="_blank" rel="noopener noreferrer">Открыть запущенную программу <IconArrowUpRight :size="14" /></a>
           </div>
-          <p class="maker-hint">Скопируйте токен в запущенный агент. После закрытия этой формы его нельзя будет посмотреть снова.</p>
-        </div>
-        <p v-if="liveError" class="maker-error" role="alert">{{ liveError }}</p>
-        <p v-if="demo" class="maker-hint">В демонстрационном режиме подключение недоступно.</p>
-      </section>
-      <section class="maker-step maker-last" aria-labelledby="maker-sync-heading">
-        <div class="maker-step-header"><span class="maker-number">3</span><div><h4 id="maker-sync-heading">Подключить агент</h4><p>Запустите SwimTab Sync на компьютере с Meet Manager и выберите найденное соревнование.</p></div></div>
-        <div class="maker-agent-links" v-if="!demo">
-          <a href="https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.0/SwimTab-Sync.exe" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync.exe <IconArrowUpRight :size="14" /></a>
-          <a href="http://127.0.0.1:18765/" target="_blank" rel="noopener noreferrer">Открыть запущенный агент <IconArrowUpRight :size="14" /></a>
-        </div>
-        <div class="maker-address"><span>URL СИНХРОНИЗАЦИИ</span><code>{{ syncUrl }}</code></div>
-        <div class="maker-address maker-config"><span>ID ПУБЛИКАЦИИ</span><code>{{ publication.id }}</code></div>
-        <div class="maker-address maker-config"><span>АДРЕС СТРАНИЦЫ</span><code>/{{ publication.id }}/athletes.html</code></div>
-        <p class="maker-muted">Страница обновляется после успешной передачи данных агентом. Сохранение подключения и запуск при входе в Windows настраиваются в самом агенте.</p>
-        <button v-if="!demo" type="button" class="maker-watch-button" :disabled="controlsBusy" @click="loadStatus()">Обновить состояние</button>
-      </section>
+        </section>
+        <section class="maker-step" aria-labelledby="maker-live-heading">
+          <div class="maker-step-header"><span class="maker-number">2</span><div><h4 id="maker-live-heading">Получите ключ подключения</h4><p>Сверьте название с тем, что обнаружила программа.</p></div></div>
+          <template v-if="!liveToken">
+            <label class="maker-field" for="maker-live-name">Название соревнования в Meet Manager</label>
+            <input id="maker-live-name" v-model="expectedName" class="maker-text-input" :disabled="controlsBusy || demo" autocomplete="off" />
+            <button type="button" class="primary-button maker-publish" :disabled="controlsBusy || demo || !expectedName.trim() || !status || Boolean(statusError)" @click="createLiveToken">{{ liveBusy ? 'Создаём…' : 'Создать ключ' }}</button>
+          </template>
+          <template v-else>
+            <label class="maker-field" for="maker-live-token">Ключ — показывается только сейчас</label>
+            <input id="maker-live-token" class="maker-text-input maker-secret" :value="liveToken" readonly autocomplete="off" spellcheck="false" />
+            <button type="button" class="primary-button maker-publish" @click="copyToken">{{ tokenCopied ? 'Ключ скопирован' : 'Скопировать ключ' }}</button>
+            <p class="maker-hint">Вставьте ключ в SwimTab Sync. После закрытия карточки его нельзя будет посмотреть снова.</p>
+          </template>
+          <p v-if="status?.source === 'lenex'" class="maker-hint">Файл останется текущим источником до первой успешной передачи из Live Info.</p>
+        </section>
+        <section class="maker-step">
+          <div class="maker-step-header"><span class="maker-number">3</span><div><h4>Запустите обновление</h4><p>В SwimTab Sync вставьте ключ и нажмите «Запустить синхронизацию». Вернитесь сюда: после первой передачи страница появится, а выше будет время связи.</p></div></div>
+        </section>
+      </template>
+      <template v-else>
+        <section class="maker-step">
+          <h4>{{ status.live_bound ? 'Управление обновлением' : 'Завершите подключение' }}</h4>
+          <p class="maker-muted maker-compact">{{ status.live_bound ? 'Откройте SwimTab Sync, чтобы проверить работу, приостановить или возобновить обновление. Сохранение подключения и автозапуск настраиваются там же.' : 'Ключ уже создан. Откройте SwimTab Sync на компьютере с Meet Manager, выберите соревнование и запустите синхронизацию. Если ключ потерян, замените его в настройках ниже.' }}</p>
+          <a v-if="!demo" class="primary-button maker-publish maker-primary-link" :href="agentUrl" target="_blank" rel="noopener noreferrer">Открыть SwimTab Sync <IconArrowUpRight :size="15" /></a>
+          <div v-if="!demo" class="maker-agent-links maker-secondary-link"><a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать программу для Windows <IconArrowUpRight :size="14" /></a></div>
+        </section>
+      </template>
+      <p v-if="liveError" class="maker-error" role="alert">{{ liveError }}</p>
+
+      <details v-if="status?.live_connected" class="maker-details">
+        <summary>Настройки подключения</summary>
+        <template v-if="liveToken && status.live_bound">
+          <label class="maker-field" for="maker-live-token">Ключ — показывается только сейчас</label>
+          <input id="maker-live-token" class="maker-text-input maker-secret" :value="liveToken" readonly autocomplete="off" spellcheck="false" />
+          <button type="button" class="maker-watch-button" @click="copyToken">{{ tokenCopied ? 'Ключ скопирован' : 'Скопировать ключ' }}</button>
+        </template>
+        <label class="maker-field" for="maker-live-name">Название соревнования в Meet Manager</label>
+        <input id="maker-live-name" v-model="expectedName" class="maker-text-input" :disabled="controlsBusy || demo" autocomplete="off" />
+        <p v-if="status.live_expected_name !== expectedName" class="maker-hint">Текущий ключ настроен на «{{ status.live_expected_name }}». Чтобы применить новое название, замените ключ.</p>
+        <p class="maker-muted">При смене турнира программа остановит передачу. Замена ключа потребует повторного подключения.</p>
+        <button type="button" class="maker-watch-button" :disabled="controlsBusy || demo || !expectedName.trim() || Boolean(statusError)" @click="createLiveToken">Заменить ключ</button>
+        <button type="button" class="maker-watch-button maker-danger" :disabled="controlsBusy || demo || Boolean(statusError)" @click="revokeLiveToken">Отключить Live Info</button>
+        <p class="maker-hint">Отключение отзывает ключ, но сохраняет опубликованную страницу.</p>
+      </details>
+
+      <details class="maker-details">
+        <summary>Технические данные</summary>
+        <div class="maker-address"><span>URL синхронизации</span><code>{{ syncUrl }}</code><button type="button" class="maker-watch-button" @click="copyDetail('URL', syncUrl)">Скопировать URL</button></div>
+        <div class="maker-address maker-config"><span>ID публикации</span><code>{{ publication.id }}</code><button type="button" class="maker-watch-button" @click="copyDetail('ID', publication.id)">Скопировать ID</button></div>
+        <div class="maker-address maker-config"><span>Адрес страницы</span><code>{{ pageUrl }}</code><button type="button" class="maker-watch-button" @click="copyDetail('Адрес', pageUrl)">Скопировать адрес</button></div>
+        <p v-if="copiedDetail" class="maker-hint" role="status">{{ copiedDetail.startsWith('Не удалось') ? copiedDetail : copiedDetail + ' скопирован' }}</p>
+      </details>
     </template>
   </div>
 </template>
 
 <style scoped>
-.athlete-maker{padding:21px 25px 26px;min-width:0}
-.maker-intro{padding-bottom:18px}
-.maker-intro h3{margin:0 0 7px;font-size:17px;font-weight:650;letter-spacing:-.02em;color:var(--ink)}
-.maker-intro>p,.maker-step-header p{margin:0;color:#597488;font-size:12px;line-height:1.55}
-.maker-current{margin-top:11px;color:#2c7059;font-size:12px;line-height:1.5;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.maker-current a,.maker-success a{color:var(--accent);font-weight:650;display:inline-flex;align-items:center;gap:3px;text-decoration:none}
-.maker-current a:hover,.maker-success a:hover{text-decoration:underline}
-.maker-source{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin-bottom:16px}
-.maker-source button{display:flex;align-items:center;gap:8px;min-width:0;text-align:left;padding:9px 10px;border:1px solid var(--rule);border-radius:6px;color:#597488;background:#fff;cursor:pointer;font:inherit}
+.athlete-maker{padding:21px 23px 26px;min-width:0;color:var(--ink)}
+.maker-intro h3{margin:0 0 5px;font-size:17px;font-weight:650;letter-spacing:-.02em}
+.maker-intro p,.maker-method-heading p,.maker-step-header p{margin:0;color:#597488;font-size:12px;line-height:1.55}
+.maker-status{margin:15px 0 18px;padding:12px;border:1px solid #dce5eb;border-radius:7px;background:#f8fafc;min-width:0}
+.maker-status-top{display:flex;align-items:flex-start;justify-content:space-between;gap:6px;flex-wrap:wrap;font-size:12px}
+.maker-status-top strong{display:flex;gap:5px;align-items:center;font-weight:650}
+.maker-status-top svg{flex:none}
+.maker-status-top strong svg,.maker-success svg{color:var(--success)}
+.maker-status-top a,.maker-agent-links a{color:var(--accent);font-weight:600;display:inline-flex;align-items:center;gap:4px;text-decoration:none}
+.maker-status-top a:hover,.maker-agent-links a:hover{text-decoration:underline}
+.maker-status-line,.maker-contact p{font-size:11.5px;color:#597488;line-height:1.5;margin:6px 0 0;overflow-wrap:anywhere}
+.maker-status-line b{font-weight:650;color:var(--ink)}
+.maker-contact{border-top:1px solid #e0e8ed;padding-top:9px;margin-top:9px;font-size:12px}
+.maker-contact strong{font-weight:650}
+.maker-method-heading h4,.maker-step h4{font-size:13px;font-weight:650;line-height:1.4;margin:0 0 5px}
+.maker-source{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:10px 0 17px}
+.maker-source button{display:grid;grid-template-rows:auto auto 1fr;justify-items:start;gap:4px;min-width:0;text-align:left;padding:10px;border:1px solid var(--rule);border-radius:6px;color:#597488;background:#fff;cursor:pointer;font:inherit}
 .maker-source button[aria-pressed="true"]{color:var(--accent);border-color:#91bed9;background:var(--accent-soft)}
 .maker-source button:disabled{cursor:default}
-.maker-source button svg{flex:none}
-.maker-source button span{display:grid;gap:3px;min-width:0}
 .maker-source strong{font-size:12px;font-weight:650}
-.maker-source small{font-size:10px;line-height:1.35}
-.maker-step{border-top:1px solid var(--rule);padding:19px 0 21px}
-.maker-last{padding-bottom:0}
-.maker-step-header{display:flex;align-items:flex-start;gap:10px;margin-bottom:15px}
-.maker-step-header h4{font-size:13px;font-weight:650;color:var(--ink);margin:2px 0 4px;line-height:1.35}
-.maker-step-header p{font-size:11.5px}
+.maker-source small{font-size:10.5px;line-height:1.4}
+.maker-step{border-top:1px solid var(--rule);padding:15px 0}
+.maker-step-header{display:flex;align-items:flex-start;gap:9px}
+.maker-step-header>div{min-width:0}
+.maker-step-header h4{margin:1px 0 4px}
 .maker-number{width:24px;height:24px;flex:none;display:grid;place-items:center;background:var(--accent-soft);border:1px solid #d5e5ee;color:var(--accent);border-radius:5px;font-weight:700;font-size:12px}
-.maker-upload{display:flex;flex-direction:column;justify-content:center;align-items:center;min-height:96px;gap:6px;border:1px dashed #91bed9;border-radius:7px;background:#f8fbfd;position:relative;color:var(--accent);cursor:pointer;padding:13px 10px;text-align:center}
+.maker-upload{display:flex;justify-content:center;align-items:center;min-height:44px;gap:7px;border:1px dashed #91bed9;border-radius:6px;background:#f8fbfd;position:relative;color:var(--accent);cursor:pointer;padding:10px;text-align:center;margin-top:12px}
 .maker-upload:hover,.maker-upload:focus-within{border-color:var(--accent);background:#eff7fc}
 .maker-upload:focus-within{outline:2px solid #2279b5;outline-offset:3px}
-.maker-upload span{font-size:12px;font-weight:650;overflow-wrap:anywhere;max-width:100%}
+.maker-upload span{font-size:12px;font-weight:650;overflow-wrap:anywhere;min-width:0}
+.maker-upload svg{flex:none}
 .maker-upload input{opacity:0;position:absolute;inset:0;width:100%;height:100%;cursor:pointer}
-.maker-hint{font-size:11px;color:#637c8f;display:block;margin-top:8px}
+.maker-filename{font-size:12px;color:var(--ink);margin:7px 0 0;overflow-wrap:anywhere}
+.maker-hint{font-size:11px;color:#637c8f;display:block;margin:7px 0 0;line-height:1.5;overflow-wrap:anywhere}
 .maker-muted{font-size:12px;color:#597488;line-height:1.55;margin:9px 0 0}
-.maker-error{font-size:12px;color:#a33f37;background:#fff2ef;border:1px solid #f2d8d1;padding:10px;border-radius:5px;line-height:1.5;margin:10px 0 0}
-.maker-empty{background:#f8fafc;border:1px solid #e1e9ed;border-radius:6px;padding:12px;color:#62798d;font-size:12px;line-height:1.5;margin:0}
-.maker-meet{font-size:12px;line-height:1.5;font-weight:650;margin:0 0 13px;color:var(--ink);overflow-wrap:anywhere}
+.maker-compact{margin:0}
+.maker-error,.maker-warning{font-size:12px;color:#a33f37;background:#fff2ef;border:1px solid #f2d8d1;padding:9px;border-radius:5px;line-height:1.5;margin:9px 0 0;overflow-wrap:anywhere}
+.maker-warning{color:#8b642a;background:#fcf8f0;border-color:#ede1c7}
+.maker-meet{font-size:12px;line-height:1.5;font-weight:650;margin:10px 0 13px;color:var(--ink);overflow-wrap:anywhere}
 .maker-meet small{display:block;color:#637c8f;font-size:11px;font-weight:400;margin-top:4px}
 .maker-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid #dee8ef;border-radius:6px;overflow:hidden}
 .maker-stats>div{display:grid;place-items:center;align-content:center;gap:5px;text-align:center;padding:11px 2px;border-right:1px solid #dee8ef}
 .maker-stats>div:last-child{border:0}
-.maker-stats strong{font-size:21px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
+.maker-stats strong{font-size:20px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}
 .maker-stats span{font-size:10px;color:#607b90;line-height:1.4}
 .maker-results{font-size:11px;line-height:1.5;color:#597488;margin:11px 0 0}
 .maker-warnings{padding:0;margin:13px 0 0;list-style:none;display:grid;gap:8px}
 .maker-warnings li{font-size:11px;color:#956d30;display:flex;align-items:center;gap:6px;line-height:1.45}
 .maker-warnings svg{flex:none}
-.maker-address span{font-weight:700;letter-spacing:.05em;color:#6b889c;font-size:10px;display:block;margin-bottom:9px}
-.maker-address code{display:block;padding:11px;background:#f5f8fa;border:1px solid #e1e9ee;color:#4e6d80;border-radius:6px;font:11px/1.5 var(--mono);overflow-wrap:anywhere}
-.maker-config{margin-top:12px}
-.maker-field{display:block;color:var(--ink);font-size:12px;font-weight:650;margin-bottom:7px}
-.maker-text-input{box-sizing:border-box;width:100%;min-width:0;border:1px solid #d5e5ee;border-radius:6px;padding:10px;background:#fff;color:var(--ink);font:inherit;font-size:12px}
+.maker-address{margin-top:12px}
+.maker-address span{font-weight:650;color:#637c8f;font-size:11px;display:block;margin-bottom:5px}
+.maker-address code{display:block;padding:9px;background:#f5f8fa;border:1px solid #e1e9ee;color:#4e6d80;border-radius:6px;font:11px/1.5 var(--mono);overflow-wrap:anywhere}
+.maker-field{display:block;color:var(--ink);font-size:12px;font-weight:650;margin:12px 0 7px}
+.maker-text-input{box-sizing:border-box;width:100%;min-width:0;border:1px solid #cbdbe5;border-radius:6px;padding:10px;background:#fff;color:var(--ink);font:inherit;font-size:12px}
 .maker-text-input:focus{outline:2px solid #2279b5;outline-offset:1px}
-.maker-token{margin-top:15px}
-.maker-token-row{display:flex;align-items:stretch;gap:6px}
-.maker-token-row input{font-family:var(--mono)}
-.maker-copy{border:1px solid #d5e5ee;border-radius:6px;padding:0 10px;color:var(--accent);background:#f8fbfd;font:inherit;font-size:12px;cursor:pointer}
+.maker-secret{font-family:var(--mono)}
 .maker-publish{margin-top:12px;width:100%;min-height:44px}
-.maker-watch-button{display:block;margin-top:8px;padding:4px 0;border:0;background:none;color:var(--accent);font:inherit;font-size:12px;text-align:left;cursor:pointer;text-decoration:underline}
+.maker-primary-link{display:flex;align-items:center;justify-content:center;gap:6px;text-align:center;text-decoration:none;font-size:12px}
+.maker-watch-button{display:block;margin-top:8px;padding:5px 0;border:0;background:none;color:var(--accent);font:inherit;font-size:12px;text-align:left;cursor:pointer;text-decoration:underline}
 .maker-watch-button:disabled{opacity:.55;cursor:default}
-.maker-agent-links{display:grid;gap:8px;margin:0 0 14px}
-.maker-agent-links a{display:inline-flex;align-items:center;gap:5px;color:var(--accent);font-size:12px;font-weight:650;text-decoration:none}
-.maker-agent-links a:hover{text-decoration:underline}
-.maker-success{display:flex;align-items:flex-start;gap:8px;margin-top:13px;padding:12px;background:#f0faf4;border:1px solid #cce4d6;color:#296850;border-radius:6px;font-size:12px}
-.maker-success>div{display:grid;gap:7px}
-@media(max-width:500px){.athlete-maker{padding:18px 17px 22px}}
+.maker-refresh{margin-top:6px;font-size:11px}
+.maker-agent-links{display:grid;gap:8px;margin:11px 0 0 33px}
+.maker-agent-links a{font-size:12px;line-height:1.4;overflow-wrap:anywhere}
+.maker-agent-links svg{flex:none}
+.maker-secondary-link{margin-left:0}
+.maker-success{display:flex;align-items:center;gap:7px;margin:12px 0 0;font-size:12px;color:var(--success)}
+.maker-details{border-top:1px solid var(--rule);padding:13px 0}
+.maker-details:last-child{padding-bottom:0}
+.maker-details summary{font-weight:600;color:var(--accent);font-size:12px;cursor:pointer;line-height:1.5}
+.maker-danger{color:var(--danger)}
+@media(max-width:500px){.athlete-maker{padding:17px}}
 </style>

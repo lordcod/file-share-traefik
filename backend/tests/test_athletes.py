@@ -153,6 +153,36 @@ def test_preview_publish_updates_only_athletes(prepared, monkeypatch):
     assert stored['revision'] == publication.json()['revision']
 
 
+def test_refresh_published_ui_preserves_source_data(prepared):
+    from backend.athlete_pages.storage import refresh_page
+
+    client, root, folder = prepared
+    review = client.post('/api/athletes/check', json=payload()).json()
+    assert client.post('/api/athletes/publish', json={
+        'publication_id': '2026/GNP/01', 'review_id': review['review_id']}).status_code == 200
+    page = folder / 'athletes.html'
+    current = page.read_bytes()
+    # Simulate an older renderer; never rewrite or re-parse the source export.
+    legacy = current.replace(b'</body>', b'<!-- old interface --></body>')
+    page.write_bytes(legacy)
+    snapshot = (folder / 'athletes.json').read_bytes()
+    index = (folder / 'index.html').read_bytes()
+    dry_run = refresh_page(root, '2026/GNP/01')
+    assert dry_run['changed'] and dry_run['source'] == 'lenex'
+    assert page.read_bytes() == legacy
+    assert refresh_page(root, '2026/GNP/01', apply=True) == dry_run
+    assert page.read_bytes() == current
+    assert not refresh_page(root, '2026/GNP/01', apply=True)['changed']
+    assert (folder / 'athletes.json').read_bytes() == snapshot
+    assert (folder / 'index.html').read_bytes() == index
+    broken = json.loads(snapshot)
+    broken['snapshot']['meet']['name'] = 'Wrong competition'
+    (folder / 'athletes.json').write_text(json.dumps(broken), encoding='utf-8')
+    with pytest.raises(ValueError, match='Контрольная сумма'):
+        refresh_page(root, '2026/GNP/01', apply=True)
+    assert page.read_bytes() == current
+
+
 def test_template_escapes_all_untrusted_metadata():
     dataset, _ = parse_lenex(SAMPLE, 'meet.lef')
     dataset = dataset.model_dump(mode='json')

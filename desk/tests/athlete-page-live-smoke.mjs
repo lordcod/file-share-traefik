@@ -62,7 +62,7 @@ try {
   await page.goto('http://127.0.0.1:' + app.address().port + '/athletes.html', {
     waitUntil: 'domcontentloaded',
   })
-  await page.getByText('По данным организатора · LENEX', { exact: false }).waitFor()
+  await page.getByText('Данные обновлены:', { exact: false }).waitFor()
   assert.ok(requests > 0, 'Initial JSON request should run')
 
   await page.locator('#search').fill('Соко')
@@ -147,11 +147,11 @@ try {
   await page.setViewportSize({ width: 375, height: 812 })
   const widths = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth])
   assert.ok(widths[0] <= widths[1] + 1, 'Expanded program overflows mobile: ' + widths)
-  assert.equal(await page.locator('#meet-panel-city').innerText(), 'Томск')
-  assert.equal(await page.locator('#meet-panel-date').innerText(), '26.12.2026')
+  assert.equal(await page.locator('#meet-intro-city').innerText(), 'Томск')
+  assert.equal(await page.locator('#meet-intro-date').innerText(), '26.12.2026')
   assert.equal(await page.locator('#meet-panel-pool').innerText(), '50 метров')
   assert.equal(await page.locator('.search-count').innerText(), String(initial.athletes.length + 1) + ' участников')
-  assert.match(await page.locator('#data-status').innerText(), /Live Info/)
+  assert.match(await page.locator('#data-status').innerText(), /Данные обновлены: 25\.12\.2026/)
   await page.locator('#tab-athlete').click()
   assert.match((await page.locator('.race-result').allInnerTexts()).join(' '), /00:45.12/)
   await page.locator('#search').fill('Иванова')
@@ -166,7 +166,7 @@ try {
 
   failing = true
   await page.clock.runFor(5200)
-  assert.equal(await page.locator('#meet-panel-name').innerText(), 'Кубок обновлённый',
+  assert.equal(await page.locator('#meet-intro-name').innerText(), 'Кубок обновлённый',
     'Server failure must retain the last good revision')
 
   await page.evaluate(() => {
@@ -180,7 +180,7 @@ try {
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
     document.dispatchEvent(new Event('visibilitychange'))
   })
-  assert.match(await page.locator('#data-status').textContent(), /Live Info/)
+  assert.match(await page.locator('#data-status').textContent(), /Данные обновлены: 25\.12\.2026/)
   assert.ok(requests > beforeHidden, 'Returning to tab should check immediately')
   assert.deepEqual(issues, [])
   console.log('Public athlete live data: refreshed UI, preserved selection, cached ETag, outage, hidden tab')
