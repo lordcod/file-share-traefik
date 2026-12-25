@@ -376,3 +376,50 @@ html { scroll-padding-top: 82px; }
   .footer-inner { min-height: 55px; flex-direction: row; align-items: center; }
   .footer-inner > span { display: block; }
 }
+
+/* Restore a clear SwimTab frame without bringing back duplicate meet panels. */
+body { min-height: 100vh; display: flex; flex-direction: column; }
+.content-shell { flex: 1; padding-top: 0; padding-bottom: 36px; }
+.meet-summary { background: linear-gradient(110deg, #195f98, #247bb4); color: #fff; padding: 18px 0 24px; margin-bottom: 0; }
+.meet-eyebrow { color: #e2f1fc; font-size: 13px; }
+.meet-eyebrow .search-count { color: #e2f1fc; font-size: 12px; }
+.meet-summary h1 { font-size: clamp(22px, 2.6vw, 29px); margin: 5px 0 6px; }
+.meet-context { color: #e1edf7; }
+.meet-context span + span:not([hidden])::before { color: #b7d8f6; }
+.main-workspace { max-width: none; margin-top: -10px; }
+.search-panel { box-shadow: 0 4px 16px rgba(13,59,105,.07); }
+.view-switch { margin-top: 12px; }
+.tabs { gap: 8px; align-items: center; padding: 4px 0; }
+.tabs button { border: 1px solid transparent; border-radius: 7px; padding: 9px 13px; font-size: 13px; min-height: 42px; }
+.tabs button.active { border: 1px solid #b8d5e8; background: #e8f3fb; color: #185f96; }
+.tabs button:not(.active) { background: white; border-color: #dce6ed; color: #396a8c; }
+.tab-count, .start-count { font-size: 11px; font-weight: 600; border-radius: 5px; background: #e3edf5; color: #356a91; padding: 2px 6px; margin-left: 4px; white-space: nowrap; }
+.start-count { vertical-align: middle; }
+.starts-title { margin: 18px 0 10px; }
+.remaining-title { font-size: 14px; margin: 17px 0 7px; color: #41647c; }
+.empty-starts, .browse-section { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.empty-starts { background: #fff; border: 1px solid #e0e8ef; }
+.browse-section { margin-top: 16px; padding: 13px 15px; border: 1px solid #dfe8ef; border-radius: 8px; background: white; font-size: 12px; color: #59788e; }
+.browse-program { display: inline-flex; gap: 8px; align-items: center; justify-content: center; min-height: 42px; padding: 8px 13px; border: 1px solid #bdd5e5; border-radius: 6px; background: #f1f7fc; color: #1d679e; font-weight: 650; font-size: 12px; white-space: nowrap; }
+.browse-program:hover { background: #e4f0f9; }
+.footer { background: #fff; border-top: 1px solid #dfe8ef; }
+.footer-inner { min-height: 76px; justify-content: space-between; gap: 16px; font-size: 12px; }
+.footer-brand { flex: none; }
+.footer-brand img { width: 112px; }
+.footer-description { color: #58758b; }
+@media (max-width: 560px) {
+  .content-shell { padding-top: 0; padding-bottom: 24px; }
+  .meet-summary { padding: 12px 0 20px; }
+  .meet-summary h1 { font-size: 21px; }
+  .meet-eyebrow { font-size: 12px; }
+  .meet-eyebrow .search-count { font-size: 11px; }
+  .main-workspace { margin-top: -8px; }
+  .tabs { gap: 6px; }
+  .tabs button { padding: 8px 10px; font-size: 12px; }
+  .tab-count { margin-left: 2px; padding: 2px 4px; }
+  .empty-starts, .browse-section { align-items: stretch; flex-direction: column; gap: 10px; }
+  .browse-section { margin-top: 12px; }
+  .footer-inner { min-height: 68px; flex-wrap: wrap; justify-content: space-between; gap: 10px; padding-block: 14px; }
+  .footer-inner .footer-description { display: none; }
+  .footer-inner > a { font-size: 11px; }
+}

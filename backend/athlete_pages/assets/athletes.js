@@ -224,7 +224,7 @@
     if (!athlete) {
       container.innerHTML = chosen
         ? '<p class="empty-view">Выбранного спортсмена нет в последнем обновлении. Можно найти другого выше.</p>'
-        : '<p class="empty-view">Выберите спортсмена в поиске — здесь появятся его старты.</p>';
+        : '<div class="empty-view empty-starts"><p>Выберите спортсмена в поиске — здесь появятся его старты.</p><button class="browse-program" type="button" data-browse-program>Посмотреть все дистанции <span aria-hidden="true">→</span></button></div>';
       return;
     }
     const races = (model.startsByAthlete.get(chosen) || []).map(raceView).sort((a, b) =>
@@ -245,15 +245,17 @@
     const days = [...new Set(otherRaces.map(race => race.day))];
 
     container.innerHTML = `<section class="surface profile-card">
-      <div class="profile-identity"><h2 id="chosen-name" tabindex="-1">${esc(name(athlete))}</h2><p>${esc(details(athlete))}</p><small>${races.length} ${countLabel(races.length, 'старт', 'старта', 'стартов')} · ${completed} с результатом или статусом</small></div>
+      <div class="profile-identity"><h2 id="chosen-name" tabindex="-1">${esc(name(athlete))}</h2><p>${esc(details(athlete))}</p></div>
       <div class="profile-actions"><button id="change-athlete" type="button" class="profile-button">Другой спортсмен</button>
         <button id="copy-athlete" type="button" class="copy-button">Скопировать ссылку</button></div>
-    </section>${races.length ? first : '<p class="empty-view">Старты пока не указаны.</p>'}
-    ${otherRaces.length ? `<div class="starts-title"><h2 class="section-title">${next ? 'Остальные старты и результаты' : 'Старты и результаты'}</h2><span>${otherRaces.length}</span></div>` : ''}
+    </section><div class="starts-title"><h2 class="section-title">Все старты спортсмена <span class="start-count">${races.length}</span></h2>${completed ? `<span>${completed} с результатом или статусом</span>` : ''}</div>
+    ${races.length ? first : '<p class="empty-view">Старты пока не указаны.</p>'}
+    ${next && otherRaces.length ? '<h3 class="remaining-title">Остальные старты и результаты</h3>' : ''}
     ${days.map(day => {
       const rows = otherRaces.filter(race => race.day === day);
       return `<div class="day-divider">${esc(day)} <span></span><small>${rows.length} стартов</small></div><div class="races">${rows.map(renderRace).join('')}</div>`;
-    }).join('')}`;
+    }).join('')}
+    <div class="browse-section"><span>${races.length === 1 ? 'У спортсмена один старт.' : 'Общая программа соревнований'}</span><button class="browse-program" type="button" data-browse-program>Посмотреть все дистанции <span aria-hidden="true">→</span></button></div>`;
 
   }
 
@@ -513,6 +515,7 @@
       }
     }
     model = next;
+    $('#event-count').textContent = model.snapshot.events.length;
     if (model.athleteById.has(chosen)) chosenPerson = model.athleteById.get(chosen);
     renderAthlete();
     if (chosen) $('#selection-status').textContent = model.athleteById.has(chosen)
@@ -565,6 +568,12 @@
   // The profile and schedule DOM are replaced by live revisions. Delegate their
   // controls once instead of attaching listeners to short-lived elements.
   $('#athlete-content').addEventListener('click', async event => {
+    if (event.target.closest('[data-browse-program]')) {
+      setTab('program');
+      $('#tab-program').focus({preventScroll: true});
+      $('#program-view').scrollIntoView({block: 'start', behavior: 'instant'});
+      return;
+    }
     const jump = event.target.closest('[data-program-event]');
     if (jump) {
       openProgramEvent(jump.dataset.programEvent, jump.dataset.programHeat);
@@ -637,6 +646,7 @@
     next.click(); next.focus();
   });
 
+  $('#event-count').textContent = model.snapshot.events.length;
   const initialId = new URLSearchParams(location.search).get('athlete');
   if (initialId && model.athleteById.has(initialId)) choose(initialId);
   else renderAthlete();

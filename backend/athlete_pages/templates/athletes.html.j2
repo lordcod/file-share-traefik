@@ -19,14 +19,16 @@
     </div>
   </header>
 
-  <main id="content" class="layout content-shell">
+  <main id="content" class="content-shell">
     <section class="meet-summary" aria-labelledby="page-heading">
-      <div class="meet-eyebrow">Мой старт <span class="search-count">{{ athlete_count }} участников</span></div>
-      <h1 id="page-heading"><span id="meet-intro-name">{{ meet.name }}</span></h1>
-      <p class="meet-context"><span id="meet-intro-date">{{ meet.date }}</span><span id="meet-intro-city" {% if not meet.city %}hidden{% endif %}>{{ meet.city }}</span><span id="meet-panel-pool">{{ meet.pool }}</span></p>
+      <div class="layout">
+        <div class="meet-eyebrow">Мой старт <span class="search-count">{{ athlete_count }} участников</span></div>
+        <h1 id="page-heading"><span id="meet-intro-name">{{ meet.name }}</span></h1>
+        <p class="meet-context"><span id="meet-intro-date">{{ meet.date }}</span><span id="meet-intro-city" {% if not meet.city %}hidden{% endif %}>{{ meet.city }}</span><span id="meet-panel-pool">{{ meet.pool }}</span></p>
+      </div>
     </section>
 
-    <div class="main-workspace">
+    <div class="layout main-workspace">
       <section class="search-panel surface" aria-labelledby="search-heading">
         <div class="search-head">
           <div>
@@ -47,7 +49,7 @@
       <div class="view-switch">
         <div class="tabs" role="tablist" aria-label="Старты и программа соревнования">
           <button id="tab-athlete" class="active" type="button" role="tab" aria-selected="true" aria-controls="athlete-view">Старты спортсмена</button>
-          <button id="tab-program" type="button" role="tab" aria-selected="false" aria-controls="program-view">Программа</button>
+          <button id="tab-program" type="button" role="tab" aria-selected="false" aria-controls="program-view" tabindex="-1">Все дистанции <span id="event-count" class="tab-count" aria-hidden="true"></span></button>
         </div>
         <span id="data-status" class="view-note">По данным организатора</span>
       </div>
@@ -62,7 +64,13 @@
     </div>
   </main>
 
-  <footer class="footer"><div class="layout footer-inner"><span>Начало сессии или дистанции — ориентир, а не точное время заплыва.</span></div></footer>
+  <footer class="footer">
+    <div class="layout footer-inner">
+      <a class="footer-brand" href="https://swimtab.ru/" aria-label="SwimTab — главная"><img src="{{ logo_src }}" width="112" height="31" alt="SwimTab"></a>
+      <span class="footer-description">Расписание и результаты соревнований</span>
+      <a href="{{ source_url }}">Официальные протоколы <span aria-hidden="true">↗</span></a>
+    </div>
+  </footer>
   <script type="application/json" id="swimtab-data">{{ dataset | tojson }}</script>
   <script>{{ script | safe }}</script>
 </body>
