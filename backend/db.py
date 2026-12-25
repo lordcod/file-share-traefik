@@ -59,6 +59,13 @@ CREATE TABLE IF NOT EXISTS id_sequences (
     entity TEXT PRIMARY KEY CHECK(entity IN ('users','rules')),
     last_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS athlete_live_tokens (
+    publication_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    expected_name TEXT NOT NULL,
+    identity_hash TEXT,
+    created_at TEXT NOT NULL
+);
 """
 
 def database_path():

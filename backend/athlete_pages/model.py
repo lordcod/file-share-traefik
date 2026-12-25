@@ -52,6 +52,8 @@ class Event(Entity):
     gender: str
     time: str | None = None
     round: str | None = None
+    status: int | None = None
+    official: bool | None = None
 
 
 class Heat(Entity):
@@ -59,6 +61,7 @@ class Heat(Entity):
     eventId: str
     num: int
     time: str | None = None
+    status: int | None = None
 
 
 class Place(Entity):
@@ -78,6 +81,32 @@ class Start(Entity):
     team: str | None = None
     resultId: str | None = None
     relay: bool = False
+    points: str | None = None
+    splits: dict[str, str] = Field(default_factory=dict)
+    official: bool | None = None
+
+
+class StandingsRow(Entity):
+    name: str
+    place: int | None = None
+    points: int | None = None
+    medals: tuple[int, int, int] | None = None
+
+
+class Standings(Entity):
+    name: str
+    category: str
+    kind: Literal['points', 'medals']
+    rows: tuple[StandingsRow, ...]
+
+
+class Record(Entity):
+    name: str
+    athlete: str
+    club: str = ''
+    result: str
+    date: str = ''
+    meet: str = ''
 
 
 class CompetitionSnapshot(Entity):
@@ -89,6 +118,8 @@ class CompetitionSnapshot(Entity):
     events: tuple[Event, ...] = Field(min_length=1)
     heats: tuple[Heat, ...]
     starts: tuple[Start, ...] = Field(max_length=MAX_RACES)
+    standings: tuple[Standings, ...] = ()
+    records: tuple[Record, ...] = ()
 
     @model_validator(mode='after')
     def validate_references(self):

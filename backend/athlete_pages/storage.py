@@ -1,13 +1,16 @@
 """Atomic single-file publication in an existing Splash FTP directory."""
 
 import os
+import hashlib
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import secrets
-from threading import Lock
+from threading import RLock
 from urllib.parse import quote
 
-_WRITE_LOCK = Lock()
+_WRITE_LOCK = RLock()
 
 def publication_location(root, publication_id):
     parts = publication_id.split('/')
@@ -24,23 +27,73 @@ def publication_location(root, publication_id):
     return folder
 
 
+def _atomic_write(folder, filename, content):
+    if len(content) > 32 * 1024 * 1024:
+        raise ValueError('Сформированная публикация слишком большая.')
+    temp = folder / ('.athletes-' + secrets.token_hex(12) + '.tmp')
+    try:
+        with temp.open('xb') as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, folder / filename)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _checked_folder(root, publication_id):
+    folder = publication_location(root, publication_id)
+    if not folder.is_dir() or not (folder / 'index.html').is_file() or (folder / 'index.html').is_symlink():
+        raise ValueError('Папка протоколов соревнования недоступна.')
+    return folder
+
+
 def write_page(root, publication_id, page):
-    if len(page) > 32 * 1024 * 1024:
-        raise ValueError('Сформированная страница слишком большая.')
     with _WRITE_LOCK:
-        folder = publication_location(root, publication_id)
-        # A generator must not create folders for competitions that disappeared
-        # between catalog validation and writing the page.
-        if not folder.is_dir() or not (folder / 'index.html').is_file():
-            raise ValueError('Папка протоколов соревнования недоступна.')
-        path = folder / 'athletes.html'
-        temp = folder / ('.athletes-' + secrets.token_hex(12) + '.tmp')
-        try:
-            with temp.open('xb') as stream:
-                stream.write(page)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp, path)
-        finally:
-            temp.unlink(missing_ok=True)
+        _atomic_write(_checked_folder(root, publication_id), 'athletes.html', page)
     return '/' + '/'.join(quote(part, safe='') for part in publication_id.split('/')) + '/athletes.html'
+
+
+def read_publication(root, publication_id):
+    path = publication_location(root, publication_id) / 'athletes.json'
+    if not path.is_file() or path.is_symlink():
+        return None
+    with path.open('rb') as stream:
+        raw = stream.read(32 * 1024 * 1024 + 1)
+    if len(raw) > 32 * 1024 * 1024:
+        raise ValueError('Сохранённая модель слишком большая.')
+    result = json.loads(raw)
+    if not isinstance(result, dict) or result.get('source') not in ('lenex', 'live-info') or not isinstance(result.get('revision'), str):
+        raise ValueError('Некорректная сохранённая модель.')
+    return result
+
+
+def publish_snapshot(root, publication_id, snapshot, source):
+    """Both adapters commit the same public model. Live changes replace JSON only.
+
+    The HTML is a standalone fallback; a legacy publication is upgraded on its
+    first structured update. A failed data write never destroys previous JSON.
+    Caller serializes source switches and token operations in the database.
+    """
+    from .renderer import build_html
+    if source not in ('lenex', 'live-info'):
+        raise ValueError('Неизвестный источник данных.')
+    data = snapshot.model_dump(mode='json')
+    encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+    revision = hashlib.sha256(source.encode() + b'\0' + encoded).hexdigest()
+    with _WRITE_LOCK:
+        folder = _checked_folder(root, publication_id)
+        previous = read_publication(root, publication_id)
+        page = folder / 'athletes.html'
+        path = '/' + '/'.join(quote(part, safe='') for part in publication_id.split('/')) + '/athletes.html'
+        if previous and previous['revision'] == revision and page.is_file() and not page.is_symlink():
+            return path, previous, False
+        envelope = {'revision': revision, 'updatedAt': datetime.now(timezone.utc).isoformat(),
+                    'source': source, 'snapshot': data}
+        body = json.dumps(envelope, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(body) > 32 * 1024 * 1024:
+            raise ValueError('Сформированная модель слишком большая.')
+        if source == 'lenex' or not previous or not page.is_file() or page.is_symlink():
+            _atomic_write(folder, 'athletes.html', build_html(snapshot, publication_id))
+        _atomic_write(folder, 'athletes.json', body)
+        return path, envelope, True

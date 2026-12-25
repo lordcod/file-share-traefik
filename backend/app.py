@@ -8,10 +8,11 @@ import secrets
 import sqlite3
 import stat
 import time
+import unicodedata
 from urllib.parse import quote
 from threading import BoundedSemaphore
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from pydantic import BaseModel, Field
 
@@ -25,6 +26,8 @@ from backend.models import MAX_ID, AccessCheck, Login, PasswordReset, RuleCreate
 from backend.errors import PolicyValidationError, policy_response, response_error, validation_response
 from backend.athlete_pages import build_html, decode_request, parse_lenex, publication_location, write_page
 from backend.athlete_pages.reviews import ReviewStore
+from backend.athlete_pages.storage import publish_snapshot, read_publication
+from backend.athlete_pages.standings import optional_tables
 from shared.acl import PASSWORD_HASHER, audit, check_access, normalize_path, utc_now, validate_rule, verify_password
 
 SESSION_SECONDS = 12 * 60 * 60
@@ -57,7 +60,7 @@ class LimitedRequestBody:
             await self.app(scope, receive, send)
             return
         limit = MAX_ATHLETES_BODY_BYTES if scope.get('path') in {
-            '/api/athletes/check'} else MAX_BODY_BYTES
+            '/api/athletes/check', '/api/athletes/live/sync'} else MAX_BODY_BYTES
         chunks = []
         size = 0
         while True:
@@ -94,6 +97,43 @@ class AthletesFile(BaseModel):
 class AthletesPublish(BaseModel):
     publication_id: str = Field(max_length=512)
     review_id: str = Field(pattern=r'^[A-Za-z0-9_-]{32}$')
+
+
+class LiveTarget(BaseModel):
+    publication_id: str = Field(max_length=512)
+
+
+class LiveToken(LiveTarget):
+    expected_name: str = Field(min_length=1, max_length=512)
+
+
+class LiveSync(LiveTarget):
+    resources: dict[str, object] = Field(max_length=5000)
+
+
+def normalized_meet_name(value):
+    return ' '.join(unicodedata.normalize('NFKC', str(value or '')).casefold().split())
+
+
+def live_identity(resources):
+    """Stable source identity, not a hash of mutable entries or results.
+
+    A change of name, number, city or first session/date needs re-pairing.
+    Session ID strengthens identity on builds exposing it in /events/bysession.
+    """
+    g = resources.get('/globals')
+    if not isinstance(g, dict) or not normalized_meet_name(g.get('name')):
+        raise ValueError('Live Info не содержит названия соревнования.')
+    sessions = g.get('sessions')
+    if not isinstance(sessions, list) or not sessions:
+        raise ValueError('Live Info не содержит сессий.')
+    dates = sorted({date.fromisoformat(s['date']).isoformat() for s in sessions})
+    groups = resources.get('/events/bysession')
+    group_sessions = groups.get('sessions', []) if isinstance(groups, dict) else []
+    first_group = min(group_sessions, key=lambda s: (s.get('date', ''), int(s.get('number', 0)))) if group_sessions else {}
+    identity = [normalized_meet_name(g.get('name')), normalized_meet_name(g.get('city')),
+                str(g.get('number') or ''), dates[0], str(first_group.get('id') or '')]
+    return digest(json.dumps(identity, ensure_ascii=False, separators=(',', ':')))
 
 
 def digest(value):
@@ -258,7 +298,7 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             except ValueError:
                 return response_error(400, "Invalid content length")
             limit = MAX_ATHLETES_BODY_BYTES if request.url.path in {
-                '/api/athletes/check'} else MAX_BODY_BYTES
+                '/api/athletes/check', '/api/athletes/live/sync'} else MAX_BODY_BYTES
             if content_length > limit or content_length < 0:
                 return response_error(413, "Request too large")
         response = await call_next(request)
@@ -360,10 +400,19 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             error(503, 'Каталог временно недоступен.')
 
     @app.get('/api/athletes/status')
-    def athletes_status(publication_id: str = Query(max_length=512), user=Depends(admin)):
+    def athletes_status(publication_id: str = Query(max_length=512), user=Depends(admin), conn=Depends(connection)):
         selected_publication(publication_id)
         page = publication_location(public_root, publication_id) / 'athletes.html'
+        try:
+            stored = read_publication(public_root, publication_id) or {}
+        except (ValueError, OSError):
+            error(503, 'Сохранённая модель временно недоступна.')
+        live = conn.execute('SELECT expected_name,identity_hash FROM athlete_live_tokens WHERE publication_id=?', (publication_id,)).fetchone()
         return {'published': page.is_file() and not page.is_symlink(),
+                'source': stored.get('source'), 'updated_at': stored.get('updatedAt'),
+                'revision': stored.get('revision'), 'live_connected': live is not None,
+                'live_expected_name': live['expected_name'] if live else None,
+                'live_bound': bool(live and live['identity_hash']),
                 'url': '/' + '/'.join(quote(
                     part, safe='') for part in publication_id.split('/')) + '/athletes.html'}
 
@@ -371,9 +420,9 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
         dates = {session.date.isoformat() for session in snapshot.sessions}
         known_dates = set(publication.get('sessionDates', []))
         if known_dates and dates.isdisjoint(known_dates):
-            error(422, 'Даты LENEX не совпадают с датами выбранного соревнования.')
+            error(422, 'Даты источника не совпадают с датами выбранного соревнования.')
         if not any(date.startswith(str(publication['year']) + '-') for date in dates):
-            error(422, 'Год LENEX не совпадает с годом выбранной публикации.')
+            error(422, 'Год источника не совпадает с годом выбранной публикации.')
 
     @app.post('/api/athletes/check')
     def athletes_check(payload: AthletesFile, user=Depends(admin)):
@@ -398,16 +447,82 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
                 error(409, 'Проверка устарела. Выберите файл и проверьте его заново.')
             validate_athlete_target(snapshot, publication)
             summary = snapshot.summary()
-            page = build_html(snapshot, payload.publication_id)
-            path = write_page(public_root, payload.publication_id, page)
+            with write_transaction(conn):
+                path, envelope, changed = publish_snapshot(public_root, payload.publication_id, snapshot, 'lenex')
+                conn.execute('DELETE FROM athlete_live_tokens WHERE publication_id=?', (payload.publication_id,))
+                panel_audit(conn, request, user['username'], 'athletes.publish', path,
+                            detail=f"{summary['athletes']} athletes, {summary['races']} starts")
         except ValueError as exc:
             error(422, str(exc))
         except OSError:
             error(503, 'Не удалось сохранить страницу спортсменов.')
+        return {'published': True, 'url': path, 'summary': summary, 'revision': envelope['revision']}
+
+    @app.post('/api/athletes/live/token')
+    def issue_live_token(payload: LiveToken, request: Request, user=Depends(admin), conn=Depends(connection)):
+        selected_publication(payload.publication_id)
+        name = payload.expected_name.strip()
+        if not normalized_meet_name(name):
+            error(422, 'Укажите точное название соревнования в Meet Manager.')
+        token = secrets.token_urlsafe(32)
         with write_transaction(conn):
-            panel_audit(conn, request, user['username'], 'athletes.publish', path,
-                        detail=f"{summary['athletes']} athletes, {summary['races']} starts")
-        return {'published': True, 'url': path, 'summary': summary}
+            conn.execute('''INSERT INTO athlete_live_tokens(publication_id,token_hash,expected_name,identity_hash,created_at)
+                VALUES(?,?,?,NULL,?) ON CONFLICT(publication_id) DO UPDATE SET token_hash=excluded.token_hash,
+                expected_name=excluded.expected_name,identity_hash=NULL,created_at=excluded.created_at''',
+                         (payload.publication_id, digest(token), name, utc_now()))
+            panel_audit(conn, request, user['username'], 'athletes.live.pair', '/' + payload.publication_id)
+        return {'token': token, 'publication_id': payload.publication_id, 'expected_name': name}
+
+    @app.post('/api/athletes/live/revoke')
+    def revoke_live_token(payload: LiveTarget, request: Request, user=Depends(admin), conn=Depends(connection)):
+        # Revocation remains possible if the publication was removed from the catalog.
+        with write_transaction(conn):
+            conn.execute('DELETE FROM athlete_live_tokens WHERE publication_id=?', (payload.publication_id,))
+            panel_audit(conn, request, user['username'], 'athletes.live.revoke', '/' + payload.publication_id)
+        return {'revoked': True}
+
+    @app.post('/api/athletes/live/sync')
+    def sync_live(payload: LiveSync, request: Request, conn=Depends(connection)):
+        auth = request.headers.get('Authorization', '')
+        if not re.fullmatch(r'Bearer [A-Za-z0-9_-]{43}', auth):
+            error(401, 'Требуется ключ Live Info.')
+        token_hash = digest(auth[7:])
+        def verify_token():
+            token = conn.execute('SELECT * FROM athlete_live_tokens WHERE publication_id=? AND token_hash=?',
+                                 (payload.publication_id, token_hash)).fetchone()
+            if token is None:
+                error(401, 'Ключ Live Info недействителен для этой публикации.')
+            return token
+        token = verify_token()
+        publication = selected_publication(payload.publication_id)
+        try:
+            from backend.athlete_pages.live_info import normalize_live_info
+            identity = live_identity(payload.resources)
+            if normalized_meet_name(payload.resources['/globals']['name']) != normalized_meet_name(token['expected_name']):
+                error(409, 'Открыто другое соревнование. Отправка остановлена.')
+            if token['identity_hash'] and token['identity_hash'] != identity:
+                error(409, 'Идентификатор соревнования изменился. Нужна повторная привязка.')
+            with athlete_parse_slots:
+                snapshot = normalize_live_info(payload.resources)
+                standings, records = optional_tables(payload.resources)
+                snapshot = snapshot.model_copy(update={'standings': standings, 'records': records})
+            validate_athlete_target(snapshot, publication)
+            with write_transaction(conn):
+                token = verify_token()
+                if normalized_meet_name(snapshot.meet.name) != normalized_meet_name(token['expected_name']) or (token['identity_hash'] and token['identity_hash'] != identity):
+                    error(409, 'Открыто другое соревнование. Отправка остановлена.')
+                path, envelope, changed = publish_snapshot(public_root, payload.publication_id, snapshot, 'live-info')
+                conn.execute('UPDATE athlete_live_tokens SET identity_hash=? WHERE publication_id=?',
+                             (identity, payload.publication_id))
+                if changed:
+                    panel_audit(conn, request, 'live-info', 'athletes.live.sync', path,
+                                detail=envelope['revision'])
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            error(422, 'Некорректные данные Live Info. Проверьте источник.')
+        except OSError:
+            error(503, 'Не удалось сохранить данные соревнования.')
+        return {'published': True, 'url': path, 'revision': envelope['revision'], 'changed': changed,
+                'summary': snapshot.summary()}
 
     @app.get("/api/health")
     def health(conn=Depends(connection)):

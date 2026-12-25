@@ -146,7 +146,11 @@ def test_preview_publish_updates_only_athletes(prepared, monkeypatch):
     assert again.status_code == 200
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
     assert not any(path.name.startswith('.athletes-') for path in folder.iterdir())
-    assert {path.name for path in folder.iterdir()} == {'index.html', 'athletes.html'}
+    assert {path.name for path in folder.iterdir()} == {'index.html', 'athletes.html', 'athletes.json'}
+    stored = json.loads((folder / 'athletes.json').read_text(encoding='utf-8'))
+    assert stored['source'] == 'lenex'
+    assert stored['snapshot'] == embedded_data(html)
+    assert stored['revision'] == publication.json()['revision']
 
 
 def test_template_escapes_all_untrusted_metadata():
@@ -245,3 +249,82 @@ def test_unauthed_and_missing_csrf(prepared):
     assert client.post('/api/athletes/check', json=payload()).status_code == 403
     client.cookies.clear()
     assert client.get('/api/athletes/status?publication_id=2026/GNP/01').status_code == 401
+
+
+def test_live_token_identity_revoke_and_equal_sources(prepared):
+    from backend.tests.test_live_info import sample_resources
+    client, _, folder = prepared
+    publication_id = '2026/GNP/01'
+    resources = sample_resources()
+    for session in resources['/globals']['sessions'] + resources['/events/bysession']['sessions']:
+        session['date'] = '2026-12-25'
+    for event in resources['/events'].values():
+        if isinstance(event, dict) and 'date' in event:
+            event['date'] = '2026-12-25'
+    resources['/athletes'][0]['license'] = 'PRIVATE_NOT_FOR_PUBLICATION'
+    target = {'publication_id': publication_id}
+    body = {**target, 'resources': resources}
+    assert client.post('/api/athletes/live/sync', json=body).status_code == 401
+    issued = client.post('/api/athletes/live/token', json={**target, 'expected_name': resources['/globals']['name']})
+    assert issued.status_code == 200
+    token = issued.json()['token']
+    auth = {'Authorization': 'Bearer ' + token}
+    status_url = '/api/athletes/status?publication_id=' + publication_id
+    status = client.get(status_url).json()
+    assert status['live_connected'] and not status['live_bound'] and not status['published']
+    assert token not in json.dumps(status)
+    assert client.post('/api/athletes/live/sync', json={**body, 'publication_id': '2026/GNP/02'}, headers=auth).status_code == 401
+    original_name = resources['/globals']['name']
+    resources['/globals']['name'] = 'Другие соревнования'
+    assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 409
+    assert not (folder / 'athletes.json').exists()
+    resources['/globals']['name'] = original_name
+    first = client.post('/api/athletes/live/sync', json=body, headers=auth)
+    assert first.status_code == 200, first.text
+    assert first.json()['changed']
+    published = (folder / 'athletes.json').read_bytes()
+    html = (folder / 'athletes.html').read_bytes()
+    assert b'PRIVATE_NOT_FOR_PUBLICATION' not in published
+    assert json.loads(published)['source'] == 'live-info'
+    assert client.get(status_url).json()['live_bound']
+    repeated = client.post('/api/athletes/live/sync', json=body, headers=auth)
+    assert repeated.status_code == 200 and not repeated.json()['changed']
+    assert (folder / 'athletes.json').read_bytes() == published
+    old_city = resources['/globals']['city']
+    resources['/globals']['city'] = 'Другой город'
+    assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 409
+    assert (folder / 'athletes.json').read_bytes() == published
+    resources['/globals']['city'] = old_city
+    heat_key = next(k for k in resources if k.startswith('/heats/byid/'))
+    heat = resources.pop(heat_key)
+    assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 422
+    assert (folder / 'athletes.json').read_bytes() == published
+    resources[heat_key] = heat
+    resources['/athletes'][0]['firstname'] = 'Новое имя'
+    changed = client.post('/api/athletes/live/sync', json=body, headers=auth)
+    assert changed.status_code == 200 and changed.json()['changed']
+    assert (folder / 'athletes.html').read_bytes() == html  # live updates are JSON-only
+    assert (folder / 'athletes.json').read_bytes() != published
+    assert client.post('/api/athletes/live/revoke', json=target).json()['revoked']
+    assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 401
+    issued = client.post('/api/athletes/live/token', json={**target, 'expected_name': original_name})
+    auth = {'Authorization': 'Bearer ' + issued.json()['token']}
+    review = client.post('/api/athletes/check', json=payload()).json()
+    assert client.post('/api/athletes/publish', json={**target, 'review_id': review['review_id']}).status_code == 200
+    status = client.get(status_url).json()
+    assert status['source'] == 'lenex' and not status['live_connected']
+    assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 401
+    assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+
+
+def test_live_optional_tables_public_projection():
+    from backend.athlete_pages.standings import optional_tables
+    source = {'/medals': {'categories': [{'name': 'Общий', 'teams': [{'name': 'Клуб', 'place': 1, 'medals': [3, 2, 1]}]}]},
+              '/pointscores': [{'id': 42, 'name': 'Очки'}],
+              '/pointscores/42': {'id': 42, 'name': 'Очки', 'categories': [{'name': 'Все', 'teams': [{'name': 'Клуб', 'place': 1, 'points': 123}]}]},
+              '/records': [{'id': 1, 'name': 'Рекорды'}],
+              '/records/1': {'id': 1, 'name': 'Рекорды', 'records': [{'name': 'Имя', 'swimtime': '30.01', 'clubname': 'Клуб', 'meet': {'date': '2026-01-01', 'name': 'Старт'}, 'license': 'hidden'}]}}
+    standings, records = optional_tables(source)
+    assert standings[0].rows[0].medals == (3, 2, 1)
+    assert standings[1].rows[0].points == 123
+    assert records[0].result == '30.01' and 'license' not in records[0].model_dump()
