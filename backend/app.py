@@ -14,7 +14,7 @@ from threading import BoundedSemaphore
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -32,6 +32,7 @@ from backend.athlete_pages.standings import optional_tables
 from shared.acl import PASSWORD_HASHER, audit, check_access, normalize_path, utc_now, validate_rule, verify_password
 
 SESSION_SECONDS = 12 * 60 * 60
+LIVE_CONNECT_SECONDS = 180
 LOGIN_WINDOW = 5 * 60
 COOKIE = "swimtab_session"
 MAX_BODY_BYTES = 65536
@@ -106,6 +107,21 @@ class LiveTarget(BaseModel):
 
 class LiveToken(LiveTarget):
     expected_name: str = Field(min_length=1, max_length=512)
+
+
+class LiveConnect(LiveTarget):
+    model_config = ConfigDict(extra='forbid')
+    expected_name: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+class LiveConnectTicket(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    ticket: str = Field(pattern=r'^[A-Za-z0-9_-]{43}$')
+    current_token: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{43}$')
+
+
+class LiveClaimTicket(LiveConnectTicket):
+    confirm_replace: bool = Field(default=False, strict=True)
 
 
 class LiveSync(LiveTarget):
@@ -452,6 +468,7 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             with write_transaction(conn):
                 path, envelope, changed = publish_snapshot(public_root, payload.publication_id, snapshot, 'lenex')
                 conn.execute('DELETE FROM athlete_live_tokens WHERE publication_id=?', (payload.publication_id,))
+                conn.execute('DELETE FROM athlete_live_connect_tickets WHERE publication_id=?', (payload.publication_id,))
                 panel_audit(conn, request, user['username'], 'athletes.publish', path,
                             detail=f"{summary['athletes']} athletes, {summary['races']} starts")
         except ValueError as exc:
@@ -460,26 +477,141 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             error(503, 'Не удалось сохранить страницу спортсменов.')
         return {'published': True, 'url': path, 'summary': summary, 'revision': envelope['revision']}
 
+    def checked_live_name(value):
+        name = value.strip()
+        if (len(name) > 512 or not normalized_meet_name(name)
+                or any(unicodedata.category(char).startswith('C') for char in name)):
+            error(422, 'Укажите точное название соревнования в Meet Manager.')
+        return name
+
+    def rotate_live_token(conn, publication_id, name):
+        token = secrets.token_urlsafe(32)
+        conn.execute('''INSERT INTO athlete_live_tokens(publication_id,token_hash,expected_name,identity_hash,created_at)
+            VALUES(?,?,?,NULL,?) ON CONFLICT(publication_id) DO UPDATE SET token_hash=excluded.token_hash,
+            expected_name=excluded.expected_name,identity_hash=NULL,created_at=excluded.created_at,last_seen_at=NULL''',
+                     (publication_id, digest(token), name, utc_now()))
+        conn.execute('DELETE FROM athlete_live_connect_tickets WHERE publication_id=?', (publication_id,))
+        return token
+
     @app.post('/api/athletes/live/token')
     def issue_live_token(payload: LiveToken, request: Request, user=Depends(admin), conn=Depends(connection)):
         selected_publication(payload.publication_id)
-        name = payload.expected_name.strip()
-        if not normalized_meet_name(name):
-            error(422, 'Укажите точное название соревнования в Meet Manager.')
-        token = secrets.token_urlsafe(32)
+        name = checked_live_name(payload.expected_name)
         with write_transaction(conn):
-            conn.execute('''INSERT INTO athlete_live_tokens(publication_id,token_hash,expected_name,identity_hash,created_at)
-                VALUES(?,?,?,NULL,?) ON CONFLICT(publication_id) DO UPDATE SET token_hash=excluded.token_hash,
-                expected_name=excluded.expected_name,identity_hash=NULL,created_at=excluded.created_at,last_seen_at=NULL''',
-                         (payload.publication_id, digest(token), name, utc_now()))
+            token = rotate_live_token(conn, payload.publication_id, name)
             panel_audit(conn, request, user['username'], 'athletes.live.pair', '/' + payload.publication_id)
         return {'token': token, 'publication_id': payload.publication_id, 'expected_name': name}
+
+    @app.post('/api/athletes/live/connect')
+    def create_live_connect(payload: LiveConnect, request: Request,
+                            user=Depends(admin), conn=Depends(connection)):
+        body_only_live_connect(request)
+        publication = selected_publication(payload.publication_id)
+        ticket = secrets.token_urlsafe(32)
+        with write_transaction(conn):
+            now = int(time.time())
+            session = conn.execute('''SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id
+                WHERE s.token_hash=? AND s.expires_at>? AND u.active=1 AND u.role='admin' ''',
+                                   (user['token_hash'], now)).fetchone()
+            if session is None:
+                error(401, 'Authentication required')
+            live = conn.execute('SELECT expected_name FROM athlete_live_tokens WHERE publication_id=?',
+                                (payload.publication_id,)).fetchone()
+            name = checked_live_name(payload.expected_name if payload.expected_name is not None else
+                                     live['expected_name'] if live else publication['title'])
+            conn.execute('DELETE FROM athlete_live_connect_tickets WHERE expires_at<=?', (now,))
+            conn.execute('''INSERT INTO athlete_live_connect_tickets
+                (publication_id,ticket_hash,session_hash,expected_name,expires_at,
+                 previewed_at,previewed_token_hash,previewed_live_name)
+                VALUES(?,?,?,?,?,NULL,NULL,NULL)
+                ON CONFLICT(publication_id) DO UPDATE SET ticket_hash=excluded.ticket_hash,
+                session_hash=excluded.session_hash,expected_name=excluded.expected_name,
+                expires_at=excluded.expires_at,previewed_at=NULL,
+                previewed_token_hash=NULL,previewed_live_name=NULL''',
+                         (payload.publication_id, digest(ticket), user['token_hash'], name, now + LIVE_CONNECT_SECONDS))
+        return {'ticket': ticket, 'publication_id': payload.publication_id, 'expected_name': name,
+                'live_connected': live is not None}
+
+    def valid_live_connect(conn, ticket):
+        now = int(time.time())
+        row = conn.execute('''SELECT t.publication_id,t.expected_name,t.previewed_at,
+            t.previewed_token_hash,t.previewed_live_name,u.username,
+            l.token_hash AS current_hash,l.expected_name AS current_name
+            FROM athlete_live_connect_tickets t JOIN sessions s ON s.token_hash=t.session_hash
+            JOIN users u ON u.id=s.user_id
+            LEFT JOIN athlete_live_tokens l ON l.publication_id=t.publication_id
+            WHERE t.ticket_hash=? AND t.expires_at>? AND s.expires_at>? AND u.active=1 AND u.role='admin' ''',
+                           (digest(ticket), now, now)).fetchone()
+        if row is None:
+            error(410, 'Ссылка для подключения устарела. Откройте Sync заново из панели SwimTab.')
+        return row
+
+    def reusable_live_token(row, current_token):
+        return bool(current_token and row['current_hash']
+                    and normalized_meet_name(row['current_name']) == normalized_meet_name(row['expected_name'])
+                    and hmac.compare_digest(digest(current_token), row['current_hash']))
+
+    def body_only_live_connect(request):
+        # A browser history, referrer or access log must not receive the ticket
+        # or a live token via a URL. Native Sync must send credentials in POST JSON.
+        if request.scope.get('query_string'):
+            error(400, 'Передавайте данные подключения только в теле POST-запроса.')
+
+    @app.post('/api/athletes/live/connect/preview')
+    def preview_live_connect(payload: LiveConnectTicket, request: Request, conn=Depends(connection)):
+        body_only_live_connect(request)
+        with write_transaction(conn):
+            row = valid_live_connect(conn, payload.ticket)
+            selected_publication(row['publication_id'])
+            conn.execute('''UPDATE athlete_live_connect_tickets
+                SET previewed_at=?,previewed_token_hash=?,previewed_live_name=?
+                WHERE ticket_hash=?''', (int(time.time()), row['current_hash'],
+                                          row['current_name'], digest(payload.ticket)))
+        return {'publication_id': row['publication_id'], 'expected_name': row['expected_name'],
+                'live_connected': bool(row['current_hash']),
+                'reusable': reusable_live_token(row, payload.current_token)}
+
+    @app.post('/api/athletes/live/connect/claim')
+    def claim_live_connect(payload: LiveClaimTicket, request: Request, conn=Depends(connection)):
+        body_only_live_connect(request)
+        # All checks and redemption are serialized with rotation, revoke and
+        # LENEX publication. A stale reusable preview must not rotate a token.
+        with write_transaction(conn):
+            row = valid_live_connect(conn, payload.ticket)
+            if row['previewed_at'] is None:
+                error(409, 'Сначала проверьте соревнование и подключение в SwimTab Sync.')
+            selected_publication(row['publication_id'])
+            row = valid_live_connect(conn, payload.ticket)
+            # Compare-and-swap against the state the user just reviewed.
+            # A revoke, another pairing or new token between preview and claim
+            # must force a fresh preview even when confirm_replace=true.
+            if (row['previewed_token_hash'] != row['current_hash']
+                    or row['previewed_live_name'] != row['current_name']):
+                error(409, 'Подключение изменилось после проверки. Проверьте соревнование и ключ заново.')
+            if reusable_live_token(row, payload.current_token):
+                # The agent already owns this token. Never expose a stored hash
+                # as a credential, and do not clear bound identity/last contact.
+                token = payload.current_token
+                conn.execute('DELETE FROM athlete_live_connect_tickets WHERE ticket_hash=?',
+                             (digest(payload.ticket),))
+                reused = True
+            else:
+                if row['current_hash'] and not payload.confirm_replace:
+                    error(409, 'Ключ уже подключён. Подтвердите его замену в SwimTab Sync.')
+                token = rotate_live_token(conn, row['publication_id'], row['expected_name'])
+                reused = False
+            panel_audit(conn, request, row['username'],
+                        'athletes.live.reuse' if reused else 'athletes.live.pair',
+                        '/' + row['publication_id'])
+        return {'token': token, 'publication_id': row['publication_id'],
+                'expected_name': row['expected_name'], 'reused': reused}
 
     @app.post('/api/athletes/live/revoke')
     def revoke_live_token(payload: LiveTarget, request: Request, user=Depends(admin), conn=Depends(connection)):
         # Revocation remains possible if the publication was removed from the catalog.
         with write_transaction(conn):
             conn.execute('DELETE FROM athlete_live_tokens WHERE publication_id=?', (payload.publication_id,))
+            conn.execute('DELETE FROM athlete_live_connect_tickets WHERE publication_id=?', (payload.publication_id,))
             panel_audit(conn, request, user['username'], 'athletes.live.revoke', '/' + payload.publication_id)
         return {'revoked': True}
 

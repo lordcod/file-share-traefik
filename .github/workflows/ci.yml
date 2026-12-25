@@ -24,6 +24,12 @@ jobs:
         run: python -m pytest -q backend/tests
       - name: Validate backend syntax
         run: python -m compileall -q backend
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - name: Test native Sync against the real temporary panel API
+        run: python scripts/syncagent-integration.py
 
   frontend:
     runs-on: ubuntu-latest

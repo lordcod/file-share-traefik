@@ -19,10 +19,14 @@ import (
 var agentHTML string
 
 type agentDeps struct {
-	inspect              func(context.Context, string) (MeetIdentity, error)
-	catalog              func(context.Context) ([]CatalogEntry, error)
-	match                func(MeetIdentity, []CatalogEntry) []CatalogEntry
-	collect              func(context.Context, string, MeetIdentity) (map[string]json.RawMessage, string, error)
+	inspect func(context.Context, string) (MeetIdentity, error)
+	catalog func(context.Context) ([]CatalogEntry, error)
+	match   func(MeetIdentity, []CatalogEntry) []CatalogEntry
+	collect func(context.Context, string, MeetIdentity) (map[string]json.RawMessage, string, error)
+	// preflight reads and validates a complete snapshot; it never sends data.
+	preflight            func(context.Context, string, MeetIdentity) error
+	previewConnect       func(context.Context, string, string) (connectReceipt, error)
+	claimConnect         func(context.Context, string, string, bool) (connectReceipt, error)
 	send                 func(context.Context, string, string, map[string]json.RawMessage) (sendReceipt, error)
 	heartbeat            func(context.Context, string, string) (sendReceipt, error)
 	heartbeatInterval    time.Duration
@@ -45,40 +49,49 @@ type publicEntry struct {
 	SessionDates []string
 }
 type publicState struct {
-	Source            string
-	Meet              *publicMeet
-	Catalog           []publicEntry
-	Matches           []string
-	Selected          string
-	Phase             string
-	Message           string
-	ErrorCode         int
-	RunMeet           string
-	RunPublication    string
-	SourceVerified    bool
-	LastContact       string
-	LastSuccess       string
-	Revision          string
-	Sent              int
-	Panel             string
-	RememberAvailable bool
-	SavedPublication  string
-	SavedUsable       bool
-	ResumeEnabled     bool
-	StartupAvailable  bool
-	StartupEnabled    bool
-	ConfigError       string
+	Source             string
+	Meet               *publicMeet
+	Catalog            []publicEntry
+	Matches            []string
+	Selected           string
+	Phase              string
+	Message            string
+	ErrorCode          int
+	RunMeet            string
+	RunPublication     string
+	SourceVerified     bool
+	SourceReady        bool
+	LastContact        string
+	LastSuccess        string
+	Revision           string
+	Sent               int
+	Panel              string
+	RememberAvailable  bool
+	SavedPublication   string
+	SavedUsable        bool
+	ResumeEnabled      bool
+	StartupAvailable   bool
+	StartupEnabled     bool
+	ConfigError        string
+	PendingPublication string
+	PendingName        string
+	PendingReplace     bool
+	PendingMatches     bool
+	Connecting         bool
 }
 
 type agent struct {
-	mu       sync.Mutex
-	deps     agentDeps
-	csrf     string
-	exit     func()
-	state    publicState
-	identity MeetIdentity
-	cancel   context.CancelFunc
-	saved    *pairing
+	mu               sync.Mutex
+	deps             agentDeps
+	csrf             string
+	exit             func()
+	state            publicState
+	identity         MeetIdentity
+	cancel           context.CancelFunc
+	saved            *pairing
+	pendingTicket    string
+	pendingConnected bool
+	pendingReusable  bool
 }
 
 func newAgent(source string, deps agentDeps, exit func()) (*agent, error) {
@@ -157,7 +170,7 @@ func (a *agent) rememberLocked(p pairing) error {
 func (a *agent) forget() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.activeLocked() || a.state.Phase == "detecting" {
+	if a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
 		return errors.New("Сначала остановите синхронизацию.")
 	}
 	if a.deps.store == nil {
@@ -200,13 +213,15 @@ func (a *agent) detect(ctx context.Context, source string) error {
 		return err
 	}
 	a.mu.Lock()
-	if a.activeLocked() || a.state.Phase == "detecting" {
+	if a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
 		a.mu.Unlock()
 		return errors.New("Сначала остановите синхронизацию.")
 	}
-	if err := a.disarmLocked(); err != nil {
-		a.mu.Unlock()
-		return err
+	if a.saved != nil && a.saved.Source != base {
+		if err := a.disarmLocked(); err != nil {
+			a.mu.Unlock()
+			return err
+		}
 	}
 	a.identity = MeetIdentity{}
 	a.state.Source = base
@@ -217,6 +232,8 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	a.state.RunMeet = ""
 	a.state.RunPublication = ""
 	a.state.SourceVerified = false
+	a.state.SourceReady = false
+	a.state.PendingMatches = false
 	a.state.ErrorCode = 0
 	a.state.LastContact = ""
 	a.state.LastSuccess = ""
@@ -231,19 +248,23 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	identity, err := a.deps.inspect(ctx, base)
 	if err != nil || strings.TrimSpace(identity.Name) == "" {
 		a.mu.Lock()
-		a.state.Phase = "idle"
-		a.state.Message = "Не удалось обнаружить соревнование. Проверьте адрес и открытое соревнование в Meet Manager."
+		a.state.Phase = "unavailable"
+		a.state.Message = "Live Info пока не отвечает корректно. Включите Live Info в Meet Manager и нажмите «Проверить снова»."
 		a.mu.Unlock()
-		return errors.New("Не удалось обнаружить соревнование.")
+		return errors.New("Не удалось прочитать соревнование из Live Info. Проверьте Meet Manager и повторите проверку.")
 	}
 	entries, err := a.deps.catalog(ctx)
 	if err != nil {
 		a.mu.Lock()
 		a.state.Meet = &publicMeet{Name: identity.Name, City: identity.City, Number: identity.Number, Dates: identity.Dates}
-		a.state.Phase = "idle"
-		a.state.Message = "Соревнование обнаружено, но каталог недоступен. Повторите обнаружение."
+		a.state.Phase = "unavailable"
+		a.state.Message = "Live Info работает, но список публикаций SwimTab недоступен. Проверьте интернет и нажмите «Проверить снова»."
 		a.mu.Unlock()
 		return errors.New("Не удалось загрузить каталог.")
+	}
+	var preflightErr error
+	if a.deps.preflight != nil {
+		preflightErr = a.deps.preflight(ctx, base, identity)
 	}
 	matches := a.deps.match(identity, entries)
 	catalog := make([]publicEntry, 0, len(entries))
@@ -257,13 +278,21 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.identity = identity
+	if a.saved != nil && !identityEqual(a.saved.Identity, identity) {
+		if err := a.disarmLocked(); err != nil {
+			a.state.Phase = "failed"
+			a.state.Message = "Не удалось безопасно отключить прежнее автоподключение."
+			return err
+		}
+	}
 	a.state.SourceVerified = true
+	a.state.SourceReady = preflightErr == nil
 	a.state.Meet = &publicMeet{Name: identity.Name, City: identity.City, Number: identity.Number, Dates: identity.Dates}
 	a.state.Catalog = catalog
 	a.state.Matches = matchIDs
 	a.updateSavedLocked()
 	a.state.Phase = "ready"
-	a.state.Message = "Выберите публикацию и введите ключ из панели."
+	a.state.Message = "Live Info проверен. Выберите публикацию и запустите синхронизацию."
 	if len(matches) == 1 {
 		a.state.Selected = matches[0].ID
 		a.state.Message = "Найдено одно совпадение. Проверьте публикацию перед запуском."
@@ -275,6 +304,20 @@ func (a *agent) detect(ctx context.Context, source string) error {
 				a.state.Message = "Найдена сохранённая привязка. Проверьте её и нажмите «Запустить синхронизацию»."
 				break
 			}
+		}
+	}
+	a.updatePendingLocked()
+	if preflightErr != nil {
+		a.state.Phase = "blocked"
+		var conflict *SourceHeatConflict
+		if errors.As(preflightErr, &conflict) {
+			a.state.Message = "Live Info включён, соревнование найдено, но данные заплывов противоречат друг другу (дистанция №" + conflict.EventNumber + "). Ничего не отправлено. Проверьте заплывы в Meet Manager, перезапустите Live Info и нажмите «Проверить снова»."
+		} else if errors.Is(preflightErr, ErrMeetChanged) {
+			a.state.SourceVerified = false
+			a.state.PendingMatches = false
+			a.state.Message = "Во время проверки изменилось открытое соревнование. Убедитесь, что выбрано нужное, и нажмите «Проверить снова»."
+		} else {
+			a.state.Message = "Соревнование найдено, но Live Info пока не отдаёт полный согласованный набор данных. Ничего не отправлено. Нажмите «Проверить снова»."
 		}
 	}
 	return nil
@@ -290,11 +333,18 @@ func (a *agent) startWithOptions(publicationID, token string, remember, resume b
 	token = strings.TrimSpace(token)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.activeLocked() || a.state.Phase == "detecting" {
+	return a.startLocked(publicationID, token, remember, resume)
+}
+
+func (a *agent) startLocked(publicationID, token string, remember, resume bool) error {
+	if a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
 		return errors.New("Синхронизация уже запущена или выполняется обнаружение.")
 	}
-	if a.identity.Name == "" || len(a.state.Catalog) == 0 {
-		return errors.New("Сначала обнаружьте соревнование и загрузите каталог.")
+	if a.identity.Name == "" || len(a.state.Catalog) == 0 || !a.state.SourceVerified {
+		return errors.New("Сначала проверьте Live Info и выберите публикацию.")
+	}
+	if !a.state.SourceReady {
+		return errors.New("Проверка данных Live Info не пройдена. Устраните проблему и нажмите «Проверить снова».")
 	}
 	targetTitle := ""
 	found := false
@@ -363,6 +413,9 @@ func (a *agent) stop() {
 func (a *agent) stopExplicit() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.state.Connecting {
+		return errors.New("Подождите завершения проверки подключения.")
+	}
 	err := a.disarmLocked()
 	a.cancelLocked()
 	return err
@@ -480,6 +533,8 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 				a.state.Phase = "failed"
 				a.state.Message = "В Meet Manager открыто другое соревнование. Отправка остановлена. Выполните обнаружение заново."
 				a.state.SourceVerified = false
+				a.state.SourceReady = false
+				a.state.PendingMatches = false
 				a.state.Meet = nil
 				a.state.Catalog = nil
 				a.state.Matches = nil
@@ -521,6 +576,7 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 							a.state.Message = "Публикация на сервере изменилась. Передаём данные заново."
 						} else {
 							a.state.Phase = "running"
+							a.state.SourceReady = true
 							a.state.Message = "Данные не изменились. Связь с сервером подтверждена."
 						}
 					}
@@ -603,9 +659,14 @@ func (a *agent) bindingFailed(failure *sendError) {
 	a.state.Phase = "failed"
 	a.state.ErrorCode = failure.code
 	a.state.Message = "Синхронизация остановлена. " + failure.message
+	if failure.code == 422 {
+		a.state.SourceReady = false
+	}
 	if failure.code == 409 {
 		a.identity = MeetIdentity{}
 		a.state.SourceVerified = false
+		a.state.SourceReady = false
+		a.state.PendingMatches = false
 		a.state.Meet = nil
 		a.state.Catalog = nil
 		a.state.Matches = nil
@@ -641,7 +702,10 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+a.csrf+"'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 	origin := "http://" + uiAddress
-	if r.Host != uiAddress || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != origin) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	// Permit only a top-level navigation to the harmless HTML page from the panel.
+	// Cross-site API reads and all cross-site POST requests remain forbidden.
+	landing := r.Method == http.MethodGet && r.URL.Path == "/" && r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
+	if r.Host != uiAddress || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != origin) || (r.Header.Get("Sec-Fetch-Site") == "cross-site" && !landing) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
@@ -676,11 +740,21 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/start":
 		var body struct {
-			PublicationID, Token string
-			Remember, Resume     bool
+			PublicationID, Token             string
+			Remember, Resume, ConfirmReplace bool
 		}
 		if err = decodeBody(w, r, &body); err == nil {
-			err = a.startWithOptions(body.PublicationID, body.Token, body.Remember, body.Resume)
+			err = a.startFromUI(r.Context(), body.PublicationID, body.Token, body.ConfirmReplace)
+		}
+	case "/connect/preview":
+		var body struct{ Ticket string }
+		if err = decodeBody(w, r, &body); err == nil {
+			err = a.previewConnection(r.Context(), body.Ticket)
+		}
+	case "/connect/cancel":
+		var body struct{}
+		if err = decodeBody(w, r, &body); err == nil {
+			err = a.cancelConnection()
 		}
 	case "/stop":
 		err = a.stopExplicit()
@@ -692,6 +766,10 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = a.loginStartup(body.Enabled)
 		}
 	case "/exit":
+		if a.snapshot().Connecting {
+			jsonResponse(w, 400, map[string]string{"error": "Сначала завершите проверку подключения."})
+			return
+		}
 		a.shutdown()
 		jsonResponse(w, 200, map[string]bool{"ok": true})
 		if a.exit != nil {

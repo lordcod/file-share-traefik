@@ -187,6 +187,20 @@ func openUI() error {
 }
 
 func run() error {
+	// The custom protocol carries a short-lived ticket, not the permanent key.
+	// Never include the raw argument in errors or command output.
+	var connectTicket string
+	if len(os.Args) > 1 && strings.HasPrefix(strings.ToLower(os.Args[1]), "swimtab-sync:") {
+		if len(os.Args) != 2 {
+			return ErrInvalidConnectURI
+		}
+		var err error
+		connectTicket, err = ParseConnectURI(os.Args[1])
+		if err != nil {
+			return err
+		}
+		os.Args = os.Args[:1]
+	}
 	inspect := flag.Bool("inspect", false, "обнаружить соревнование и вывести каталог без публикации")
 	noOpen := flag.Bool("no-open", false, "не открывать браузер")
 	base := flag.String("source", defaultSource, "адрес Live Info")
@@ -198,6 +212,13 @@ func run() error {
 		defer stop()
 		return inspectCLI(inspectCtx, *base)
 	}
+	if runtime.GOOS == "windows" && connectTicket == "" {
+		// Register the per-user launch association, not Windows autostart.
+		// Existing portable installs continue to work if registration is denied.
+		if err := RegisterCurrentConnectProtocol(); err != nil {
+			fmt.Fprintln(os.Stderr, "Не удалось зарегистрировать открытие SwimTab Sync из панели.")
+		}
+	}
 	source, err := validateBase(*base)
 	if err != nil {
 		return err
@@ -205,6 +226,9 @@ func run() error {
 	listener, err := net.Listen("tcp4", uiAddress)
 	if err != nil {
 		if existingAgent() {
+			if connectTicket != "" {
+				return OpenConnectUI(connectTicket)
+			}
 			if *noOpen {
 				return nil
 			}
@@ -223,6 +247,11 @@ func run() error {
 	agent, err := newAgent(source, agentDeps{
 		inspect: Inspect, catalog: func(ctx context.Context) ([]CatalogEntry, error) { return FetchCatalog(ctx, catalogURL) },
 		match: MatchCatalog, collect: Collect, send: remote.Send, heartbeat: remote.Heartbeat,
+		preflight: func(ctx context.Context, source string, expected MeetIdentity) error {
+			_, _, err := Collect(ctx, source, expected)
+			return err
+		},
+		previewConnect: remote.PreviewConnect, claimConnect: remote.ClaimConnect,
 		store: store, startup: startup, startupOn: startupOn,
 		interval: syncInterval, maxBackoff: maxBackoff,
 	}, cancel)
@@ -240,7 +269,41 @@ func run() error {
 	} else if trayCleanup != nil {
 		defer trayCleanup()
 	}
-	agent.resumeSaved()
+	// An explicit launch for a publication must not silently resume an older
+	// target. The ticket will be previewed, then the organizer chooses Start.
+	if connectTicket == "" {
+		agent.resumeSaved()
+	}
+	if agent.snapshot().Phase == "idle" {
+		// Auto-discovery only reads local Live Info and the public catalog.
+		// It never starts sending or changes a saved, disabled resume setting.
+		go func() {
+			// A fast browser can preview a launch ticket before this goroutine
+			// runs. Wait for that short request and still perform discovery.
+			for ctx.Err() == nil {
+				s := agent.snapshot()
+				if s.Phase != "idle" && s.Phase != "unavailable" {
+					return
+				}
+				if !s.Connecting {
+					_ = agent.detect(ctx, s.Source)
+				}
+				phase := agent.snapshot().Phase
+				if phase != "idle" && phase != "unavailable" {
+					return
+				}
+				delay := 100 * time.Millisecond
+				if phase == "unavailable" {
+					delay = 10 * time.Second
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(delay):
+				}
+			}
+		}()
+	}
 	go func() {
 		<-ctx.Done()
 		agent.shutdown()
@@ -249,8 +312,14 @@ func run() error {
 		_ = server.Shutdown(shutdown)
 	}()
 	fmt.Println("SwimTab Live Info: http://" + uiAddress + "/")
-	if !*noOpen {
-		if err := openUI(); err != nil {
+	if !*noOpen || connectTicket != "" {
+		var err error
+		if connectTicket != "" {
+			err = OpenConnectUI(connectTicket)
+		} else {
+			err = openUI()
+		}
+		if err != nil {
 			showLaunchError("Не удалось открыть браузер. Откройте http://" + uiAddress + "/ вручную.")
 		}
 	}

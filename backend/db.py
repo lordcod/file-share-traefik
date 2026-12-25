@@ -67,6 +67,18 @@ CREATE TABLE IF NOT EXISTS athlete_live_tokens (
     created_at TEXT NOT NULL,
     last_seen_at TEXT
 );
+CREATE TABLE IF NOT EXISTS athlete_live_connect_tickets (
+    publication_id TEXT PRIMARY KEY,
+    ticket_hash TEXT NOT NULL UNIQUE,
+    session_hash TEXT NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+    expected_name TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    previewed_at INTEGER,
+    previewed_token_hash TEXT,
+    previewed_live_name TEXT
+);
+CREATE INDEX IF NOT EXISTS athlete_live_connect_expiry_idx ON athlete_live_connect_tickets(expires_at);
+CREATE INDEX IF NOT EXISTS athlete_live_connect_session_idx ON athlete_live_connect_tickets(session_hash);
 """
 
 def database_path():
@@ -84,6 +96,15 @@ def init_db(path):
         with write_transaction(conn):
             if 'last_seen_at' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
                 conn.execute('ALTER TABLE athlete_live_tokens ADD COLUMN last_seen_at TEXT')
+            # Existing local installations may already have the first ticket
+            # table. An unpreviewed ticket must never become claimable during
+            # the upgrade; previewed_at is deliberately NULL by default.
+            if 'previewed_at' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_connect_tickets)')}:
+                conn.execute('ALTER TABLE athlete_live_connect_tickets ADD COLUMN previewed_at INTEGER')
+            if 'previewed_token_hash' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_connect_tickets)')}:
+                conn.execute('ALTER TABLE athlete_live_connect_tickets ADD COLUMN previewed_token_hash TEXT')
+            if 'previewed_live_name' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_connect_tickets)')}:
+                conn.execute('ALTER TABLE athlete_live_connect_tickets ADD COLUMN previewed_live_name TEXT')
             for entity in ("users", "rules"):
                 largest = conn.execute(f"SELECT coalesce(max(id),0) FROM {entity}").fetchone()[0]
                 conn.execute("""INSERT INTO id_sequences(entity,last_id) VALUES(?,?)

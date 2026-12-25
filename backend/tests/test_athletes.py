@@ -281,6 +281,483 @@ def test_unauthed_and_missing_csrf(prepared):
     assert client.get('/api/athletes/status?publication_id=2026/GNP/01').status_code == 401
 
 
+def test_live_connect_preview_and_atomic_claim(prepared):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from backend.db import closing_db
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    status_url = '/api/athletes/status?publication_id=2026/GNP/01'
+    existing = client.post('/api/athletes/live/token',
+                           json={**target, 'expected_name': 'Название в Meet Manager'}).json()
+    before = client.get(status_url).json()
+    issued = client.post(base, json=target)
+    assert issued.status_code == 200
+    assert issued.headers['cache-control'] == 'no-store'
+    ticket = issued.json()['ticket']
+    assert re.fullmatch(r'[A-Za-z0-9_-]{43}', ticket)
+    metadata = {**target, 'expected_name': existing['expected_name'], 'live_connected': True}
+    assert issued.json() == {**metadata, 'ticket': ticket}
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        row = dict(conn.execute('SELECT * FROM athlete_live_connect_tickets').fetchone())
+        assert row['ticket_hash'] == hashlib.sha256(ticket.encode()).hexdigest()
+        assert ticket not in row.values()
+        assert row['previewed_at'] is None
+        assert conn.execute('SELECT token_hash FROM athlete_live_tokens').fetchone()[0] == hashlib.sha256(existing['token'].encode()).hexdigest()
+    with TestClient(client.app) as anonymous:
+        assert anonymous.post(base, json=target).status_code == 401
+        assert anonymous.post(base + '/claim', json={'ticket': ticket}).status_code == 409, 'Preview is mandatory'
+        for _ in range(2):
+            preview = anonymous.post(base + '/preview', json={'ticket': ticket})
+            assert preview.status_code == 200
+            assert preview.json() == {**metadata, 'reusable': False}
+            assert preview.headers['cache-control'] == 'no-store'
+        reusable = anonymous.post(base + '/preview',
+                                  json={'ticket': ticket, 'current_token': existing['token']})
+        assert reusable.status_code == 200
+        assert reusable.json() == {**metadata, 'reusable': True}
+        assert anonymous.post(base + '/claim', json={'ticket': ticket}).status_code == 409
+        assert anonymous.post(base + '/claim',
+                              json={'ticket': ticket, 'current_token': 'x' * 43}).status_code == 409
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert conn.execute('SELECT previewed_at FROM athlete_live_connect_tickets').fetchone()[0] is not None
+        assert conn.execute('SELECT token_hash FROM athlete_live_tokens').fetchone()[0] == hashlib.sha256(existing['token'].encode()).hexdigest()
+    assert client.get(status_url).json() == before
+    old_auth = {'Authorization': 'Bearer ' + existing['token']}
+    assert client.post('/api/athletes/live/heartbeat', json=target, headers=old_auth).status_code == 409
+
+    # Independent requests with no panel session compete for the same ticket.
+    barrier = Barrier(2)
+    def claim():
+        anonymous = TestClient(client.app)
+        try:
+            barrier.wait(timeout=10)
+            return anonymous.post(base + '/claim', json={'ticket': ticket, 'confirm_replace': True})
+        finally:
+            anonymous.close()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: claim(), range(2)))
+    assert sorted(response.status_code for response in responses) == [200, 410]
+    successful = next(response for response in responses if response.status_code == 200)
+    token = successful.json()['token']
+    assert successful.json() == {**target, 'expected_name': existing['expected_name'], 'token': token,
+                                 'reused': False}
+    assert successful.headers['cache-control'] == 'no-store'
+    assert re.fullmatch(r'[A-Za-z0-9_-]{43}', token)
+    assert token not in {ticket, existing['token']}
+    assert client.post('/api/athletes/live/heartbeat', json=target, headers=old_auth).status_code == 401
+    assert client.post('/api/athletes/live/heartbeat', json=target,
+                       headers={'Authorization': 'Bearer ' + token}).status_code == 409
+    for action in ('preview', 'claim'):
+        replay = client.post(base + '/' + action, json={'ticket': ticket})
+        assert replay.status_code == 410
+        assert ticket not in replay.text and token not in replay.text
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert conn.execute('SELECT count(*) FROM athlete_live_connect_tickets').fetchone()[0] == 0
+        assert conn.execute('SELECT token_hash FROM athlete_live_tokens').fetchone()[0] == hashlib.sha256(token.encode()).hexdigest()
+        audit_text = str([tuple(row) for row in conn.execute('SELECT * FROM audit')])
+        assert all(secret not in audit_text for secret in (ticket, token, existing['token']))
+    assert not (folder / 'athletes.json').exists()
+
+
+def test_live_connect_expiry_supersession_and_revocation(prepared, monkeypatch):
+    client, root, _ = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    status_url = '/api/athletes/status?publication_id=2026/GNP/01'
+    csrf = client.headers.pop('X-CSRF-Token')
+    assert client.post(base, json=target).status_code == 403
+    client.headers['X-CSRF-Token'] = csrf
+    assert client.post(base, json={'publication_id': '2026/GNP/02'}).status_code == 404
+    assert client.post(base, json={**target, 'expected_name': '   '}).status_code == 422
+    assert client.post(base + '/claim', json={'ticket': 'not-valid'}).status_code == 422
+
+    def issue(**extra):
+        response = client.post(base, json={**target, **extra})
+        assert response.status_code == 200
+        return response.json()
+
+    def assert_invalid(ticket):
+        for action in ('preview', 'claim'):
+            response = client.post(base + '/' + action, json={'ticket': ticket})
+            assert response.status_code == 410
+            assert ticket not in response.text
+
+    initial = issue()
+    assert initial['expected_name'] == 'Кубок Водный'
+    assert not initial['live_connected']
+    assert not client.get(status_url).json()['live_connected']
+    latest = issue(expected_name='Ручное название')
+    assert latest['expected_name'] == 'Ручное название'
+    assert_invalid(initial['ticket'])
+    monkeypatch.setattr('backend.app.LIVE_CONNECT_SECONDS', 0)
+    expired = issue()['ticket']
+    assert_invalid(expired)
+    assert not client.get(status_url).json()['live_connected']
+    monkeypatch.setattr('backend.app.LIVE_CONNECT_SECONDS', 180)
+
+    ticket = issue()['ticket']
+    assert client.post('/api/athletes/live/revoke', json=target).status_code == 200
+    assert_invalid(ticket)
+    ticket = issue()['ticket']
+    assert client.post('/api/athletes/live/token', json={**target, 'expected_name': 'Новое название'}).status_code == 200
+    assert_invalid(ticket)
+    ticket = issue()['ticket']
+    review = client.post('/api/athletes/check', json=payload()).json()
+    assert client.post('/api/athletes/publish', json={**target, 'review_id': review['review_id']}).status_code == 200
+    assert_invalid(ticket)
+    ticket = issue()['ticket']
+    assert client.post('/api/auth/logout').status_code == 200
+    assert_invalid(ticket)
+
+
+def test_live_connect_reuse_preserves_active_key_and_bound_identity(prepared):
+    from backend.db import closing_db, write_transaction
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    original = client.post('/api/athletes/live/token',
+                           json={**target, 'expected_name': 'Кубок Водный'}).json()['token']
+    with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+        conn.execute('''UPDATE athlete_live_tokens
+            SET identity_hash='verified-local-source',last_seen_at='2026-12-25T18:00:00Z'
+            WHERE publication_id=?''', (target['publication_id'],))
+    before = client.get('/api/athletes/status?publication_id=2026/GNP/01').json()
+    issued = client.post(base, json=target).json()
+    with TestClient(client.app) as sync:
+        # A wrong key must neither be reported reusable nor expose the real key.
+        wrong = sync.post(base + '/preview',
+                          json={'ticket': issued['ticket'], 'current_token': 'x' * 43})
+        assert wrong.json()['reusable'] is False
+        assert original not in wrong.text
+        ok = sync.post(base + '/preview',
+                       json={'ticket': issued['ticket'], 'current_token': original})
+        assert ok.json() == {**target, 'expected_name': 'Кубок Водный',
+                             'live_connected': True, 'reusable': True}
+        claimed = sync.post(base + '/claim',
+                            json={'ticket': issued['ticket'], 'current_token': original})
+        assert claimed.status_code == 200
+        assert claimed.json() == {**target, 'expected_name': 'Кубок Водный',
+                                  'token': original, 'reused': True}
+        assert claimed.headers['cache-control'] == 'no-store'
+        assert sync.post(base + '/claim',
+                         json={'ticket': issued['ticket'], 'current_token': original}).status_code == 410
+    assert client.get('/api/athletes/status?publication_id=2026/GNP/01').json() == before
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        saved = conn.execute('''SELECT token_hash,identity_hash,last_seen_at FROM athlete_live_tokens
+            WHERE publication_id=?''', (target['publication_id'],)).fetchone()
+        assert tuple(saved) == (hashlib.sha256(original.encode()).hexdigest(),
+                                'verified-local-source', '2026-12-25T18:00:00Z')
+        assert not conn.execute('SELECT 1 FROM athlete_live_connect_tickets').fetchone()
+        audit_text = repr([tuple(row) for row in conn.execute('SELECT * FROM audit')])
+        assert original not in audit_text and issued['ticket'] not in audit_text
+    assert not (folder / 'athletes.json').exists()
+
+
+def test_live_connect_first_claim_does_not_need_replace_confirmation(prepared):
+    from backend.db import closing_db
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    issued = client.post(base, json=target)
+    assert issued.status_code == 200 and not issued.json()['live_connected']
+    ticket = issued.json()['ticket']
+    with TestClient(client.app) as sync:
+        assert sync.post(base + '/claim', json={'ticket': ticket}).status_code == 409
+        preview = sync.post(base + '/preview', json={'ticket': ticket})
+        assert preview.json() == {**target, 'expected_name': 'Кубок Водный',
+                                  'live_connected': False, 'reusable': False}
+        claimed = sync.post(base + '/claim', json={'ticket': ticket})
+        assert claimed.status_code == 200
+        token = claimed.json()['token']
+        assert claimed.json() == {**target, 'expected_name': 'Кубок Водный',
+                                  'token': token, 'reused': False}
+        assert claimed.headers['cache-control'] == 'no-store'
+        assert sync.post(base + '/claim', json={'ticket': ticket}).status_code == 410
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert conn.execute('SELECT token_hash FROM athlete_live_tokens').fetchone()[0] == hashlib.sha256(token.encode()).hexdigest()
+        assert token not in repr([tuple(row) for row in conn.execute('SELECT * FROM audit')])
+    assert client.post('/api/athletes/live/heartbeat', json=target,
+                       headers={'Authorization': 'Bearer ' + token}).status_code == 409
+    assert not (folder / 'athletes.json').exists()
+
+
+def test_live_connect_end_to_end_synthetic_sync_reuse_and_refresh(prepared):
+    """A real local API/database/filesystem round trip; never uses live competition data."""
+    from backend.db import closing_db
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    status_url = '/api/athletes/status?publication_id=2026/GNP/01'
+    sync_url = '/api/athletes/live/sync'
+
+    # Keep the real-shaped synthetic Live Info fixture's two session dates,
+    # using only the tmp_path catalog belonging to this particular test.
+    catalog_path = root.parent / 'catalog.json'
+    catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+    catalog['competitions'][0]['sessionDates'] = ['2026-12-27', '2026-12-28']
+    catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+    resources = sample_resources()
+    resources['/athletes'][0]['license'] = 'SYNTHETIC_PRIVATE_LICENSE'
+    assert not client.get(status_url).json()['live_connected']
+    assert not (folder / 'athletes.json').exists()
+
+    # 1. Admin requests a short-lived ticket; a separate, unauthenticated
+    # local agent previews and claims it only after the preview succeeds.
+    issue = client.post(base, json={**target, 'expected_name': '  ПРОВЕРОЧНЫЙ   СТАРТ  '})
+    assert issue.status_code == 200 and issue.headers['cache-control'] == 'no-store'
+    ticket = issue.json()['ticket']
+    assert issue.json()['live_connected'] is False
+    assert issue.json()['expected_name'] == 'ПРОВЕРОЧНЫЙ   СТАРТ'
+    with TestClient(client.app) as agent:
+        preview = agent.post(base + '/preview', json={'ticket': ticket})
+        assert preview.status_code == 200
+        assert preview.json() == {**target, 'expected_name': 'ПРОВЕРОЧНЫЙ   СТАРТ',
+                                  'live_connected': False, 'reusable': False}
+        claim = agent.post(base + '/claim', json={'ticket': ticket})
+        assert claim.status_code == 200 and claim.headers['cache-control'] == 'no-store'
+        token = claim.json()['token']
+        assert re.fullmatch(r'[A-Za-z0-9_-]{43}', token)
+        assert claim.json() == {**target, 'expected_name': 'ПРОВЕРОЧНЫЙ   СТАРТ',
+                                'reused': False, 'token': token}
+        assert agent.post(base + '/claim', json={'ticket': ticket}).status_code == 410
+
+    # 2. First valid, synthetic full send publishes the public JSON and binds
+    # the source identity. Normalization allows different case/whitespace.
+    auth = {'Authorization': 'Bearer ' + token}
+    assert client.post('/api/athletes/live/heartbeat', json=target, headers=auth).status_code == 409
+    first = client.post(sync_url, json={**target, 'resources': resources}, headers=auth)
+    assert first.status_code == 200, first.text
+    assert first.json()['published'] and first.json()['changed']
+    json_path = folder / 'athletes.json'
+    html_path = folder / 'athletes.html'
+    first_json_bytes = json_path.read_bytes()
+    first_html_bytes = html_path.read_bytes()
+    first_public = json.loads(first_json_bytes)
+    assert first_public['revision'] == first.json()['revision']
+    assert first_public['source'] == 'live-info'
+    assert first_public['snapshot']['meet']['name'] == 'Проверочный старт'
+    assert len(first_public['snapshot']['starts']) == 2
+    assert any(start['result'] == '30.03' for start in first_public['snapshot']['starts'])
+    assert b'SYNTHETIC_PRIVATE_LICENSE' not in first_json_bytes
+    assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+    bound_status = client.get(status_url).json()
+    assert bound_status['live_connected'] and bound_status['live_bound']
+    assert bound_status['source'] == 'live-info'
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        before_reuse = tuple(conn.execute('''SELECT token_hash,expected_name,identity_hash,
+            created_at,last_seen_at FROM athlete_live_tokens WHERE publication_id=?''',
+                                          (target['publication_id'],)).fetchone())
+    assert before_reuse[0] == hashlib.sha256(token.encode()).hexdigest()
+    assert before_reuse[2] and before_reuse[4]
+
+    # 3. Case/whitespace variants must compare with the same normalized name
+    # as /live/sync: reuse the existing key without resetting identity or
+    # last successful heartbeat, nor rewriting the public snapshot.
+    reissue = client.post(base, json={**target, 'expected_name': 'проверочный старт'})
+    assert reissue.status_code == 200 and reissue.json()['live_connected']
+    reuse_ticket = reissue.json()['ticket']
+    with TestClient(client.app) as agent:
+        preview = agent.post(base + '/preview', json={'ticket': reuse_ticket,
+                                                       'current_token': token})
+        assert preview.status_code == 200
+        assert preview.json() == {**target, 'expected_name': 'проверочный старт',
+                                  'live_connected': True, 'reusable': True}
+        reused = agent.post(base + '/claim', json={'ticket': reuse_ticket, 'current_token': token})
+        assert reused.status_code == 200 and reused.headers['cache-control'] == 'no-store'
+        assert reused.json() == {**target, 'expected_name': 'проверочный старт',
+                                 'reused': True, 'token': token}
+        assert agent.post(base + '/claim',
+                          json={'ticket': reuse_ticket, 'current_token': token}).status_code == 410
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        after_reuse = tuple(conn.execute('''SELECT token_hash,expected_name,identity_hash,
+            created_at,last_seen_at FROM athlete_live_tokens WHERE publication_id=?''',
+                                         (target['publication_id'],)).fetchone())
+    assert after_reuse == before_reuse
+    assert client.get(status_url).json() == bound_status
+    assert json_path.read_bytes() == first_json_bytes
+    assert html_path.read_bytes() == first_html_bytes
+
+    # 4. A changed result in the SAME synthetic source updates JSON only.
+    # The original connected token is still authorized after reuse.
+    for agegroup in resources['/results/9001']['agegroups']:
+        for result in agegroup['results']:
+            result['swimtime'] = '29.87'
+    updated = client.post(sync_url, json={**target, 'resources': resources}, headers=auth)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()['changed'] and updated.json()['revision'] != first.json()['revision']
+    new_public = json.loads(json_path.read_bytes())
+    assert new_public['revision'] == updated.json()['revision']
+    assert new_public['source'] == 'live-info'
+    assert any(start['result'] == '29.87' for start in new_public['snapshot']['starts'])
+    assert json_path.read_bytes() != first_json_bytes
+    assert html_path.read_bytes() == first_html_bytes
+    assert client.get(status_url).json()['live_bound']
+    assert client.post('/api/athletes/live/heartbeat', json=target, headers=auth).status_code == 200
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert tuple(conn.execute('''SELECT token_hash,identity_hash FROM athlete_live_tokens
+            WHERE publication_id=?''', (target['publication_id'],)).fetchone()) == (
+                before_reuse[0], before_reuse[2])
+        audit_text = repr([tuple(row) for row in conn.execute('SELECT * FROM audit')])
+        assert all(secret not in audit_text for secret in (ticket, reuse_ticket, token))
+    assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+
+
+def test_live_connect_stale_reuse_and_explicit_replacement(prepared):
+    from backend.db import closing_db, write_transaction
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    old_token = client.post('/api/athletes/live/token',
+                            json={**target, 'expected_name': 'Кубок Водный'}).json()['token']
+    ticket = client.post(base, json=target).json()['ticket']
+    with TestClient(client.app) as sync:
+        assert sync.post(base + '/preview', json={'ticket': ticket, 'current_token': old_token}).json()['reusable']
+        # Simulate another concurrent writer replacing the live token while the
+        # agent still displays its earlier "reusable" preview. The real manual
+        # token endpoint also invalidates the ticket altogether.
+        with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+            conn.execute('UPDATE athlete_live_tokens SET token_hash=? WHERE publication_id=?',
+                         (hashlib.sha256(b'new-key').hexdigest(), target['publication_id']))
+        blocked = sync.post(base + '/claim', json={'ticket': ticket, 'current_token': old_token})
+        assert blocked.status_code == 409
+        assert blocked.headers['cache-control'] == 'no-store'
+        assert old_token not in blocked.text
+        with closing_db(root.parent / 'panel.sqlite3') as conn:
+            assert conn.execute('SELECT token_hash FROM athlete_live_tokens').fetchone()[0] == hashlib.sha256(b'new-key').hexdigest()
+            assert conn.execute('SELECT ticket_hash FROM athlete_live_connect_tickets').fetchone()
+        # Replacement requires an explicit confirmation; string booleans are
+        # rejected rather than being truthy by accident.
+        assert sync.post(base + '/claim',
+                         json={'ticket': ticket, 'confirm_replace': 'yes'}).status_code == 422
+        # A stale preview cannot authorize rotation even when the caller tries
+        # to force confirm_replace: first recheck the changed remote state.
+        assert sync.post(base + '/claim',
+                         json={'ticket': ticket, 'confirm_replace': True}).status_code == 409
+        assert sync.post(base + '/preview',
+                         json={'ticket': ticket, 'current_token': old_token}).json()['reusable'] is False
+        replaced = sync.post(base + '/claim', json={'ticket': ticket, 'confirm_replace': True})
+        assert replaced.status_code == 200
+        assert replaced.json()['reused'] is False
+        assert replaced.json()['token'] not in {old_token, ticket}
+        assert sync.post(base + '/claim', json={'ticket': ticket, 'confirm_replace': True}).status_code == 410
+    assert not (folder / 'athletes.json').exists()
+
+
+def test_live_connect_is_session_bound_and_never_uses_url_secrets(prepared):
+    from backend.db import closing_db, write_transaction
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    assert client.post(base + '?ticket=url-secret', json=target).status_code == 400
+    assert client.post(base, json={**target, 'unexpected': 'sensitive'}).status_code == 422
+    assert client.post(base, json={**target, 'expected_name': 'A\nB'}).status_code == 422
+    assert client.post(base, json={**target, 'expected_name': 'Valid\u202eHidden'}).status_code == 422
+    assert client.post(base, json=target, headers={'Origin': 'https://other.invalid'}).status_code == 403
+    issued = client.post(base, json=target).json()
+    ticket = issued['ticket']
+    with TestClient(client.app) as sync:
+        for action in ('preview', 'claim'):
+            response = sync.post(base + '/' + action + '?ticket=url-secret', json={'ticket': ticket})
+            assert response.status_code == 400
+            assert response.headers['cache-control'] == 'no-store'
+            assert ticket not in response.text
+        assert sync.post(base + '/preview',
+                         json={'ticket': ticket, 'unexpected': 'very-secret'}).status_code == 422
+        assert sync.post(base + '/claim', json={'ticket': ticket, 'confirm_replace': True,
+                                                'unexpected': 'very-secret'}).status_code == 422
+        assert sync.post(base + '/preview', json={'ticket': ticket}).status_code == 200
+        # Active admin session is checked at every access, not only issuance.
+        with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+            conn.execute("UPDATE sessions SET expires_at=0 WHERE token_hash=(SELECT session_hash FROM athlete_live_connect_tickets)")
+        for action in ('preview', 'claim'):
+            response = sync.post(base + '/' + action, json={'ticket': ticket})
+            assert response.status_code == 410
+            assert ticket not in response.text
+        assert sync.post(base + '/claim', json={'ticket': ticket, 'confirm_replace': True}).status_code == 410
+    with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+        conn.execute('DELETE FROM sessions WHERE expires_at=0')
+        assert conn.execute('SELECT count(*) FROM athlete_live_connect_tickets').fetchone()[0] == 0
+    assert not (folder / 'athletes.json').exists()
+
+
+def test_live_connect_expected_name_change_requires_replacement(prepared):
+    from backend.db import closing_db
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    original = client.post('/api/athletes/live/token',
+                           json={**target, 'expected_name': 'Прежнее название'}).json()['token']
+    ticket = client.post(base, json={**target, 'expected_name': 'Уточнённое название'}).json()['ticket']
+    with TestClient(client.app) as sync:
+        preview = sync.post(base + '/preview', json={'ticket': ticket, 'current_token': original})
+        assert preview.status_code == 200
+        assert preview.json() == {**target, 'expected_name': 'Уточнённое название',
+                                  'live_connected': True, 'reusable': False}
+        assert sync.post(base + '/claim',
+                         json={'ticket': ticket, 'current_token': original}).status_code == 409
+        with closing_db(root.parent / 'panel.sqlite3') as conn:
+            row = conn.execute('SELECT expected_name,token_hash FROM athlete_live_tokens').fetchone()
+            assert tuple(row) == ('Прежнее название', hashlib.sha256(original.encode()).hexdigest())
+        replaced = sync.post(base + '/claim', json={'ticket': ticket, 'confirm_replace': True})
+        assert replaced.status_code == 200
+        assert replaced.json()['reused'] is False
+        assert replaced.json()['expected_name'] == 'Уточнённое название'
+        assert replaced.json()['token'] != original
+    assert not (folder / 'athletes.json').exists()
+
+
+def test_live_connect_session_role_downgrade_and_existing_schema_upgrade(prepared):
+    from backend.db import closing_db, init_db, write_transaction
+
+    client, root, folder = prepared
+    path = root.parent / 'panel.sqlite3'
+    target = {'publication_id': '2026/GNP/01'}
+    base = '/api/athletes/live/connect'
+    issued = client.post(base, json=target).json()
+    # Upgrade a database where the ticket table predates preview tracking.
+    with closing_db(path) as conn, write_transaction(conn):
+        stored = conn.execute('SELECT * FROM athlete_live_connect_tickets').fetchone()
+        conn.execute('DROP TABLE athlete_live_connect_tickets')
+        conn.execute('''CREATE TABLE athlete_live_connect_tickets (
+            publication_id TEXT PRIMARY KEY,
+            ticket_hash TEXT NOT NULL UNIQUE,
+            session_hash TEXT NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+            expected_name TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        )''')
+        conn.execute('''INSERT INTO athlete_live_connect_tickets
+            (publication_id,ticket_hash,session_hash,expected_name,expires_at) VALUES(?,?,?,?,?)''',
+                     tuple(stored)[:5])
+    init_db(path)
+    with closing_db(path) as conn:
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_connect_tickets)')}
+        assert {'previewed_at', 'previewed_token_hash', 'previewed_live_name'} <= columns
+        assert conn.execute('SELECT previewed_at FROM athlete_live_connect_tickets').fetchone()[0] is None
+
+    with TestClient(client.app) as sync:
+        assert sync.post(base + '/claim', json={'ticket': issued['ticket']}).status_code == 409
+        assert sync.post(base + '/preview', json={'ticket': issued['ticket']}).status_code == 200
+        # A session that still exists does not authorize an old ticket if the
+        # originating user loses admin privileges.
+        with closing_db(path) as conn, write_transaction(conn):
+            conn.execute("UPDATE users SET role='viewer' WHERE username='admin'")
+        assert sync.post(base + '/claim', json={'ticket': issued['ticket']}).status_code == 410
+        assert sync.post(base + '/preview', json={'ticket': issued['ticket']}).status_code == 410
+    with closing_db(path) as conn:
+        assert not conn.execute('SELECT 1 FROM athlete_live_tokens').fetchone()
+    assert not (folder / 'athletes.json').exists()
+
+
 def test_live_token_identity_revoke_and_equal_sources(prepared):
     from backend.tests.test_live_info import sample_resources
     client, _, folder = prepared

@@ -6,7 +6,7 @@
 <title>SwimTab Sync</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f2f6fa;color:#193044;font:15px/1.5 system-ui,sans-serif}
-main{max-width:760px;margin:36px auto;padding:0 20px 36px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:24px}
+main{max-width:680px;margin:24px auto;padding:0 20px 36px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
 .brand{font-size:21px;font-weight:750;letter-spacing:-.03em}.brand span{color:#59768b;font-weight:500;font-size:15px}
 h1{font-size:26px;margin:0 0 6px;letter-spacing:-.025em}h2{font-size:17px;margin:0 0 12px}
 p{margin:6px 0 12px}.muted{color:#5d7283;font-size:13px}.card{background:white;border:1px solid #dce5ed;border-radius:12px;padding:20px;margin-top:12px}
@@ -15,18 +15,28 @@ input,select{width:100%;padding:8px 11px;background:white;color:inherit}button{p
 button.primary{background:#166a9d;border-color:#166a9d;color:white}button:disabled,input:disabled,select:disabled{opacity:.55;cursor:default}
 button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #237cb4;outline-offset:2px}.row{display:flex;gap:8px;align-items:center}.row input{flex:1;min-width:0}
 a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.meet{margin-top:12px;border-top:1px solid #e1e9ee;padding-top:12px}
-#meetName{font-weight:650}.status{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:start}.status strong{font-size:16px}
+#meetName{font-weight:650}.status{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:start}.status strong{font-size:16px}
 #phase{font-size:12px;font-weight:650;background:#e8f0f7;color:#41647c;padding:4px 8px;border-radius:5px}
-#phase[data-state="failed"],#phase[data-state="offline"]{background:#fff0ee;color:#a33630}
+#phase[data-state="failed"],#phase[data-state="offline"],#phase[data-state="blocked"],#phase[data-state="unavailable"]{background:#fff0ee;color:#a33630}
 #phase[data-state="retry"],#phase[data-state="starting"]{background:#fff3dd;color:#795710}
 #phase[data-state="running"]{background:#e5f4ec;color:#246947}
 #error,#connectionError{color:#a33630;background:#fff0ee;border:1px solid #f1d6d2;padding:10px;border-radius:6px;white-space:pre-wrap}
 #statusCard[data-state="failed"]{border-color:#e4b7b2}
 .status .actions{grid-column:1/-1;margin-top:0}.status .actions button{white-space:normal}
-.status .actions button{flex:1 1 190px}.status #exit{color:#8e3530;border-color:#d6b8b5}
+.status .actions button{flex:1 1 130px}.status #exit{color:#8e3530;border-color:#d6b8b5}
 #runContext,#success,#contact{overflow-wrap:anywhere}
 .actions{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}.actions .primary{flex:1}
 .check{display:flex;align-items:center;gap:8px}.check input{width:17px;min-height:17px;height:17px;flex:none;margin:0;padding:0;accent-color:#166a9d}
+details summary{cursor:pointer;font-weight:650;color:#41647c;padding:4px 0}
+.selected{padding:10px 12px;border:1px solid #c5d5e0;border-radius:8px;background:#f4f8fc;overflow-wrap:anywhere}
+.selected p{margin:2px 0}.selected strong{display:block}
+.results{display:grid;gap:6px;margin-top:8px}
+.results button{display:block;text-align:left;width:100%;padding:10px 12px;white-space:normal;overflow-wrap:anywhere}
+.results button[aria-pressed="true"]{border:2px solid #166a9d;padding:9px 11px;background:#eff7fc}
+.results button small{display:block;font-weight:400;color:#5d7283}
+#pending{border-left:3px solid #166a9d;padding:4px 10px;margin:12px 0;overflow-wrap:anywhere}
+#pendingWarning{color:#a33630}
+#meetMeta{overflow-wrap:anywhere}
 dialog{width:min(440px,calc(100% - 24px));max-height:calc(100% - 24px);overflow:auto;padding:22px;border:1px solid #c5d5e0;border-radius:12px;color:#193044;background:white;box-shadow:0 12px 50px #19304435}
 dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .actions{justify-content:flex-end}dialog .actions button{white-space:normal}
 [hidden]{display:none!important}@media(max-width:500px){main{margin:20px auto;padding:0 12px 24px}.card{padding:15px}.row{flex-wrap:wrap}.row input{flex-basis:100%}}
@@ -34,38 +44,39 @@ dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .action
 </head>
 <body>
 <main>
-<header><div class="brand">SwimTab <span> / Sync</span></div></header>
-<h1>Публикация из Meet Manager</h1>
-<p class="muted">Автоматическое обновление через Live Info. Для разовой публикации файла LENEX используйте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>.</p>
+<header><div class="brand">SwimTab <span> / Sync</span></div><a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">Открыть панель</a></header>
+<h1>Обновление «Мой старт»</h1>
 <section class="card status" id="statusCard" aria-live="polite">
   <div><strong>Синхронизация</strong><p id="message">Получаем состояние агента…</p><p id="runContext" class="muted" hidden></p><p id="nextAction" hidden></p><div class="muted" id="contact"></div><div class="muted" id="success"></div></div><span id="phase">—</span>
-  <div class="actions"><button id="stop" type="button" disabled>Остановить синхронизацию</button><button id="exit" type="button" disabled>Завершить приложение</button></div>
-  <div id="lifecycleHint" class="muted" style="grid-column:1/-1">Закрытие вкладки не останавливает программу. «Остановить синхронизацию» прекращает передачу, но оставляет программу открытой. «Завершить приложение» полностью закрывает её.</div>
+  <div style="grid-column:1/-1"><div class="meet" id="meet" hidden><div class="muted">Соревнование в Meet Manager</div><div id="meetName"></div><div class="muted" id="meetMeta"></div></div><p id="sourceHint" class="muted" hidden></p><button id="detect" type="button" disabled hidden>Проверить снова</button></div>
+  <div style="grid-column:1/-1" id="targetSummary">
+    <div id="pending" hidden><strong>Подключение из панели</strong><p id="pendingName"></p><p id="pendingWarning" hidden></p><p class="muted">Данные начнут отправляться только после запуска синхронизации.</p><button id="cancelPending" type="button">Отменить подключение</button></div>
+    <div class="selected" id="selectedPublication" hidden><p class="muted">Выбрана публикация</p><strong id="selectedTitle"></strong><small id="selectedId"></small></div>
+  </div>
+  <div class="actions"><button id="start" type="button" class="primary" disabled>Запустить синхронизацию</button><button id="stop" type="button" disabled>Остановить синхронизацию</button><button id="exit" type="button" disabled>Завершить приложение</button></div>
+  <div id="lifecycleHint" class="muted" style="grid-column:1/-1">Закрытие вкладки не останавливает программу. Остановка отключает обновление до нового запуска.</div>
 </section>
 <p id="connectionError" role="alert" hidden>Нет связи с локальным агентом. Текущий статус неизвестен.</p>
 <p id="error" role="alert" hidden></p>
-<section class="card">
-<h2>1. Источник</h2>
-<label for="source">Адрес Live Info</label>
-<div class="row"><input id="source" type="url" autocomplete="off" spellcheck="false"><button id="detect" type="button">Обнаружить</button></div>
-<div class="meet" id="meet" hidden><div id="meetName"></div><div class="muted" id="meetMeta"></div></div>
-</section>
-<section class="card">
-<h2>2. Публикация</h2>
-<p class="muted" id="matchHint">Сначала обнаружьте соревнование.</p>
-<label for="search">Поиск по каталогу</label>
-<input id="search" placeholder="Название или ID публикации" autocomplete="off">
-<label for="publication">Публикация SwimTab</label>
-<select id="publication"><option value="">Выберите соревнование</option></select>
-<p class="muted">ID публикации: <code id="selectedId">—</code></p>
-<p class="muted">Откройте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>, выберите эту публикацию и настройте Live Info. Скопируйте ключ для обнаруженного названия соревнования.</p>
-<label for="token">Ключ Live Info</label>
-<input id="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из панели">
+<section class="card" id="targetCard">
+<h2>Куда публиковать</h2>
+<p class="muted" id="matchHint">Ищем соревнование в Meet Manager…</p>
+<div id="catalogSearch"><button id="changePublication" type="button" disabled>Выбрать другое соревнование</button>
+<div id="searchFields" hidden><label for="search">Поиск по каталогу</label>
+<input id="search" placeholder="Название или ID публикации" autocomplete="off" disabled></div>
+<div id="publication" class="results" role="group" aria-label="Результаты поиска публикаций"></div>
+<p id="resultHint" class="muted"></p><button id="more" type="button" hidden>Показать ещё</button></div>
+<p id="pairingHint" class="muted">Откройте нужное соревнование в <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панели SwimTab</a> и нажмите «Открыть SwimTab Sync».</p>
 <p id="savedHint" class="muted" hidden></p>
+ </section>
+<details class="card" id="advanced">
+<summary>Дополнительные настройки</summary>
+<label for="source">Адрес Live Info</label>
+<div class="row"><input id="source" type="url" autocomplete="off" spellcheck="false" disabled><button id="applySource" type="button" disabled>Проверить адрес</button></div>
+<label for="token">Ключ Live Info (вручную)</label>
+<input id="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из панели" disabled>
 <div id="pairingOptions" hidden>
-  <label class="check"><input id="remember" type="checkbox"> Запомнить подключение на этом компьютере</label>
-  <label class="check"><input id="resume" type="checkbox"> Возобновлять синхронизацию при запуске агента</label>
-  <p class="muted">Ключ хранится в зашифрованном виде в профиле Windows. Автовозобновление действует только для этого соревнования и публикации. «Остановить синхронизацию» отключает его до нового запуска синхронизации.</p>
+  <p class="muted">После успешного запуска подключение сохраняется на этом компьютере. Остановка отключает автоматическое возобновление.</p>
   <button id="forget" type="button" hidden>Удалить сохранённое подключение</button>
 </div>
 <div id="startupOptions" hidden>
@@ -73,8 +84,12 @@ dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .action
   <p class="muted">Автозапуск сам по себе не включает синхронизацию. Храните приложение в постоянной папке.</p>
 </div>
 <p class="muted" id="configError" role="alert" hidden></p>
-<div class="actions"><button id="start" type="button" class="primary" disabled>Запустить синхронизацию</button></div>
-</section>
+</details>
+<dialog id="replaceDialog" aria-labelledby="replaceTitle">
+  <h2 id="replaceTitle">Заменить существующее подключение?</h2>
+  <p id="replaceDetails"></p>
+  <div class="actions"><button id="cancelReplace" type="button">Отмена</button><button id="confirmReplace" type="button" class="primary">Заменить и запустить</button></div>
+</dialog>
 <dialog id="exitDialog" aria-labelledby="exitTitle" aria-describedby="exitDetails">
   <h2 id="exitTitle">Завершить SwimTab Sync?</h2>
   <p>Программа перестанет работать в фоне и отправлять обновления. Вкладку после этого можно закрыть.</p>
@@ -86,63 +101,103 @@ dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .action
 "use strict";
 const csrf="__CSRF__";
 const $=id=>document.getElementById(id);
-let state=null, selected="", catalogKey="", initialized=false, busy=false, exited=false, refreshing=false, disconnected=false, actionVersion=0;
+let state=null, selected="", catalogKey="", initialized=false, busy=false, exited=false, refreshing=false, disconnected=false, actionVersion=0, resultLimit=8, replaceTarget=null, manualCatalog=false;
 const active=s=>["starting","running","retry","stopping"].includes(s.Phase);
-const phaseText={idle:"Не запущена",detecting:"Поиск",ready:"Ожидает запуска",starting:"Подключение",running:"Синхронизируется",retry:"Повторная попытка",stopping:"Остановка",stopped:"Остановлена",failed:"Остановлена с ошибкой",offline:"Статус неизвестен",exited:"Агент закрыт"};
+const phaseText={idle:"Не запущена",detecting:"Поиск",ready:"Ожидает запуска",starting:"Подключение",running:"Синхронизируется",retry:"Повторная попытка",stopping:"Остановка",stopped:"Остановлена",failed:"Остановлена с ошибкой",blocked:"Данные не готовы",unavailable:"Источник недоступен",offline:"Статус неизвестен",exited:"Агент закрыт"};
 function showPhase(phase){$("phase").textContent=phaseText[phase]||phase;$("phase").dataset.state=phase;$("statusCard").dataset.state=phase}
 function error(message){$("error").hidden=!message;$("error").textContent=message||""}
 function controls(){
   if(!state)return;
-  const locked=active(state)||state.Phase==="detecting"||busy||exited||disconnected;
-  $("source").disabled=locked;$("detect").disabled=locked;
-  $("search").disabled=locked||!state.Catalog?.length;
-  $("publication").disabled=locked||!state.Catalog?.length;
-  $("token").disabled=locked;
+  const locked=active(state)||state.Phase==="detecting"||state.Connecting||busy||exited||disconnected;
+  const pending=!!state.PendingPublication;
+  $("source").disabled=locked;$("detect").disabled=locked;$("applySource").disabled=locked;
+  $("detect").hidden=active(state)||state.Phase==="detecting"||exited;
+  $("search").disabled=locked||pending||!state.Catalog?.length;
+  $("changePublication").disabled=locked||pending||!state.Catalog?.length;
+  $("changePublication").textContent=manualCatalog?"Скрыть каталог":selected?"Выбрать другое соревнование":"Выбрать соревнование вручную";
+  $("searchFields").hidden=!manualCatalog;
+  $("catalogSearch").hidden=pending;
+  $("targetCard").hidden=pending||active(state)||exited;
+  for(const button of $("publication").querySelectorAll("button")){button.disabled=locked||pending;button.setAttribute("aria-pressed",String(button.dataset.id===selected))}
+  $("more").disabled=locked||pending;
+  $("token").disabled=locked||pending;
   const savedUsable=state.SavedUsable&&selected===state.SavedPublication;
-  $("start").disabled=locked||!state.SourceVerified||!state.Catalog?.some(e=>e.ID===selected)||(!$("token").value.trim()&&!savedUsable)||$("source").value.trim()!==state.Source;
-  $("remember").disabled=locked;
-  $("resume").disabled=locked||!$("remember").checked;
-  $("startup").disabled=busy||exited||disconnected;
+  const credentialReady=pending?state.PendingMatches&&selected===state.PendingPublication:!!$("token").value.trim()||savedUsable;
+  $("start").disabled=locked||!state.SourceVerified||!state.SourceReady||!state.Catalog?.some(e=>e.ID===selected)||!credentialReady||$("source").value.trim()!==state.Source;
+  $("startup").disabled=busy||state.Connecting||exited||disconnected;
   $("forget").disabled=locked;
-  $("savedHint").hidden=!state.SavedPublication;
-  $("savedHint").textContent=savedUsable?"Можно использовать сохранённый ключ для этой публикации, оставив поле пустым.":"Сохранённое подключение: "+(state.SavedPublication||"")+". Для другой привязки нужен новый ключ.";
+  $("savedHint").hidden=pending||!state.SavedPublication;
+  $("savedHint").textContent=savedUsable?"Подключение к этой публикации уже сохранено.":"Для другой публикации откройте подключение из панели.";
   $("token").placeholder=savedUsable?"Сохранённый ключ (не показывается)":"Ключ из панели";
-  $("stop").disabled=(!active(state)&&!state.ResumeEnabled)||state.Phase==="stopping"||busy||exited||disconnected;
-  $("exit").disabled=busy||exited||disconnected;
-  $("selectedId").textContent=selected||"—";
+  $("stop").disabled=(!active(state)&&!state.ResumeEnabled)||state.Phase==="stopping"||state.Connecting||busy||exited||disconnected;
+  $("exit").disabled=state.Connecting||busy||exited||disconnected;
+  $("cancelPending").disabled=state.Connecting||busy||exited||disconnected;
+  $("pending").hidden=!pending;
+  $("pendingName").textContent=pending?[state.PendingName,state.PendingPublication].filter(Boolean).join(" · "):"";
+  let warning="";
+  if(pending&&!state.SourceVerified)warning="Ожидаем проверки соревнования в Meet Manager.";
+  else if(pending&&!state.PendingMatches)warning="Открыто другое соревнование. Выберите нужное в Meet Manager и проверьте снова или отмените подключение.";
+  else if(pending&&!state.SourceReady)warning="Данные источника пока не готовы. Проверьте Live Info и повторите проверку.";
+  else if(pending&&!state.Catalog?.some(e=>e.ID===state.PendingPublication))warning="Публикация не найдена в каталоге. Проверьте снова или откройте нужную публикацию в панели.";
+  else if(pending&&state.PendingReplace)warning="У публикации уже есть подключение. Для замены потребуется подтверждение.";
+  $("pendingWarning").hidden=!warning;$("pendingWarning").textContent=warning;
+  $("pairingHint").hidden=pending||!!savedUsable||active(state);
+  const entry=state.Catalog?.find(e=>e.ID===selected);
+  $("selectedPublication").hidden=pending||!entry;
+  $("targetSummary").hidden=!pending&&!entry;
+  $("selectedTitle").textContent=entry?.Title||"";
+  $("selectedId").textContent=entry?.ID||"";
 }
 function options(){
   if(!state)return;
   const query=$("search").value.trim().toLocaleLowerCase("ru");
   const list=state.Catalog||[];
   const matches=new Set(state.Matches||[]);
-  const filtered=list.filter(e=>e.ID===selected||!query||(e.Title+" "+e.ID).toLocaleLowerCase("ru").includes(query));
+  const filtered=list.filter(e=>manualCatalog?(!query||(e.Title+" "+e.ID+" "+(e.SessionDates||[]).join(" ")).toLocaleLowerCase("ru").includes(query)):(matches.has(e.ID)&&!(matches.size===1&&e.ID===selected)));
   filtered.sort((a,b)=>Number(matches.has(b.ID))-Number(matches.has(a.ID))||b.Year-a.Year||a.Title.localeCompare(b.Title,"ru"));
-  $("publication").replaceChildren(new Option("Выберите соревнование",""));
-  for(const entry of filtered) $("publication").append(new Option((matches.has(entry.ID)?"Совпадение · ":"")+entry.Title+" · "+(entry.SessionDates?.join(", ")||entry.Year||"")+" · "+entry.ID,entry.ID));
-  $("publication").value=selected;
+  $("publication").replaceChildren();
+  for(const entry of filtered.slice(0,resultLimit)){
+    const button=document.createElement("button"),title=document.createElement("strong"),meta=document.createElement("small");
+    button.type="button";button.dataset.id=entry.ID;title.textContent=entry.Title;
+    meta.textContent=[matches.has(entry.ID)?"Совпадение":"",entry.SessionDates?.join(", ")||entry.Year,entry.ID].filter(Boolean).join(" · ");
+    button.append(title,meta);button.addEventListener("click",()=>{selected=entry.ID;$("token").value="";if(manualCatalog)controls();else options()});
+    $("publication").append(button);
+  }
+  $("resultHint").textContent=!list.length||!manualCatalog?"":!filtered.length?"Совпадений нет. Попробуйте другое название.":`Показано ${Math.min(filtered.length,resultLimit)} из ${filtered.length}`;
+  $("resultHint").hidden=!$("resultHint").textContent;
+  $("publication").hidden=!filtered.length;
+  $("more").hidden=filtered.length<=resultLimit;
+  controls();
 }
 function render(next){
   const was=state;
   state=next;
-  if(!initialized){$("source").value=next.Source;$("remember").checked=!!next.SavedPublication;$("resume").checked=!!next.ResumeEnabled;initialized=true}
-  if(was?.ResumeEnabled&&!next.ResumeEnabled)$("resume").checked=false;
+  if(!initialized||$("source").value===was?.Source){$("source").value=next.Source||"";initialized=true}
   $("pairingOptions").hidden=!next.RememberAvailable;
   $("startupOptions").hidden=!next.StartupAvailable;
   $("startup").checked=!!next.StartupEnabled;
   $("forget").hidden=!next.SavedPublication;
   $("configError").hidden=!next.ConfigError;$("configError").textContent=next.ConfigError||"";
-  if(next.Phase==="detecting"||(!next.Meet&&was?.Meet)) {$("token").value="";selected="";$("search").value=""}
+  if(next.Phase==="detecting"&&was?.Phase!=="detecting"||(!next.Meet&&was?.Meet)) {$("token").value="";selected="";$("search").value="";resultLimit=8;manualCatalog=false}
   const key=JSON.stringify([next.Source,next.Meet,next.Catalog,next.Matches]);
-  if(key!==catalogKey||(!active(next)&&was?.Phase==="detecting")){
-    catalogKey=key;selected=next.Selected||"";options();
+  if(next.PendingPublication){
+    if(next.PendingPublication!==was?.PendingPublication)$("token").value="";
+    selected=next.PendingPublication;
+  }else if(active(next)||was?.PendingPublication||!next.Catalog?.some(e=>e.ID===selected)){
+    selected=next.Selected||"";
   }
-  if(active(next)&&next.Selected!==selected){selected=next.Selected;options()}
+  if(key!==catalogKey||!!next.PendingPublication!==!!was?.PendingPublication){catalogKey=key;options()}
+  if(replaceTarget&&(!next.PendingReplace||next.PendingPublication!==replaceTarget.id||next.PendingName!==replaceTarget.name)){
+    $("replaceDialog").close();replaceTarget=null;
+  }
   $("meet").hidden=!next.Meet;
-  $("meetName").textContent=next.Meet?(next.SourceVerified?"":"Сохранённое соревнование: ")+next.Meet.Name:"";
+  $("meetName").textContent=next.Meet?(next.SourceVerified?"":"Не проверено: ")+next.Meet.Name:"";
   $("meetMeta").textContent=[next.Meet?.City,...(next.Meet?.Dates||[])].filter(Boolean).join(" · ");
   const count=next.Matches?.length||0;
-  $("matchHint").textContent=!next.Catalog?.length?"Сначала обнаружьте соревнование и загрузите каталог.":count===1?"Найдено одно совпадение. Проверьте выбранную публикацию.":count>1?"Найдено несколько совпадений. Выберите нужную публикацию.":"Точного совпадения нет. Выберите публикацию вручную.";
+  $("matchHint").hidden=!!next.PendingPublication;
+  $("matchHint").textContent=!next.Catalog?.length?"Каталог появится после проверки соревнования.":count===1?"Найдено одно совпадение. Проверьте выбранную публикацию.":count>1?"Найдено несколько совпадений. Выберите нужную публикацию.":"Точного совпадения нет. Выберите публикацию вручную.";
+  $("sourceHint").hidden=!!next.Meet;
+  $("sourceHint").textContent=next.Phase==="detecting"?"Ищем открытое соревнование…":"Откройте соревнование и включите Live Info в Meet Manager.";
   showPhase(next.Phase);
   $("message").textContent=next.Message;
   const runContext=[next.RunMeet&&("Источник: "+next.RunMeet),next.RunPublication&&("Публикация: "+next.RunPublication)].filter(Boolean).join(" → ");
@@ -151,13 +206,13 @@ function render(next){
   let nextAction="";
   if(next.Phase==="failed"){
     if(next.ErrorCode===401)nextAction="Создайте новый ключ в панели SwimTab, затем запустите синхронизацию.";
-    else if(!next.SourceVerified)nextAction="Проверьте открытое соревнование и нажмите «Обнаружить».";
+    else if(!next.SourceVerified||!next.SourceReady)nextAction="Проверьте открытое соревнование и нажмите «Проверить снова».";
     else nextAction="Проверьте источник и публикацию, устраните причину ошибки и запустите синхронизацию снова.";
-  }else if(next.Phase==="stopped")nextAction=next.SourceVerified?"Для продолжения нажмите «Запустить синхронизацию».":"Для продолжения обнаружьте соревнование заново.";
+  }else if(next.Phase==="stopped")nextAction=next.SourceVerified&&next.SourceReady?"Для продолжения нажмите «Запустить синхронизацию».":"Для продолжения проверьте соревнование снова.";
   $("nextAction").hidden=!nextAction;$("nextAction").textContent=nextAction;
   const formatDate=value=>new Date(value).toLocaleString("ru-RU");
   $("contact").textContent=next.LastContact?"Последнее подтверждение связи с сервером: "+formatDate(next.LastContact):active(next)?"Связь с сервером в этом запуске ещё не подтверждена.":"";
-  $("success").textContent=next.LastSuccess?((next.Phase==="running"?"Последняя успешная публикация: ":"Последняя успешная публикация (история): ")+formatDate(next.LastSuccess)+" · передач: "+next.Sent+(next.Phase==="running"?"":" · не подтверждает текущую синхронизацию")):"Успешных публикаций пока нет.";
+  $("success").textContent=next.LastSuccess?((next.Phase==="running"?"Последняя успешная публикация: ":"Последняя успешная публикация (история): ")+formatDate(next.LastSuccess)+" · передач: "+next.Sent+(next.Phase==="running"?"":" · не подтверждает текущую синхронизацию")):"В этом запуске подтверждённых передач ещё нет.";
   controls();
 }
 async function request(path,body){
@@ -181,22 +236,49 @@ async function action(path,body){
     if(path==="/detect")$("source").value=next.Source;
     if(path==="/start")$("token").value="";
     render(next);
-  }catch(e){error(e.message||"Не удалось выполнить действие.")}
+  }catch(e){
+    let message=e.message||"Не удалось выполнить действие.";
+    for(const secret of [body.Ticket,body.Token].filter(Boolean))message=message.split(secret).join("…");
+    error(message+(path==="/connect/preview"?" Откройте подключение из панели SwimTab снова.":""));
+  }
   finally{busy=false;controls();if(!exited)await refresh()}
 }
-$("detect").addEventListener("click",()=>{$("token").value="";selected="";$("search").value="";catalogKey="";action("/detect",{Source:$("source").value})});
-$("search").addEventListener("input",options);
-$("publication").addEventListener("change",()=>{selected=$("publication").value;$("token").value="";controls()});
+function detect(){
+  $("token").value="";selected=state?.PendingPublication||"";$("search").value="";catalogKey="";resultLimit=8;manualCatalog=false;
+  action("/detect",{Source:$("source").value});
+}
+$("detect").addEventListener("click",detect);
+$("applySource").addEventListener("click",detect);
+$("changePublication").addEventListener("click",()=>{manualCatalog=!manualCatalog;$("search").value="";resultLimit=8;options();if(manualCatalog)$("search").focus()});
+$("search").addEventListener("input",()=>{resultLimit=8;options()});
+$("more").addEventListener("click",()=>{resultLimit+=8;options()});
 $("source").addEventListener("input",()=>{$("token").value="";controls()});
 $("token").addEventListener("input",controls);
-$("remember").addEventListener("change",()=>{if(!$("remember").checked)$("resume").checked=false;controls()});
-$("resume").addEventListener("change",controls);
 $("startup").addEventListener("change",()=>action("/startup",{Enabled:$("startup").checked}));
-$("forget").addEventListener("click",()=>{$("remember").checked=false;$("resume").checked=false;action("/forget",{})});
-$("start").addEventListener("click",()=>action("/start",{PublicationID:selected,Token:$("token").value,Remember:$("remember").checked,Resume:$("resume").checked}));
+$("forget").addEventListener("click",()=>action("/forget",{}));
+$("cancelPending").addEventListener("click",()=>action("/connect/cancel",{}));
+function start(confirmReplace=false){
+  if($("start").disabled)return;
+  const remember=!!state.RememberAvailable;
+  action("/start",{PublicationID:selected,Token:state.PendingPublication?"":$("token").value.trim(),Remember:remember,Resume:remember,ConfirmReplace:confirmReplace});
+}
+$("start").addEventListener("click",()=>{
+  if($("start").disabled)return;
+  if(state.PendingPublication&&state.PendingReplace){
+    replaceTarget={id:state.PendingPublication,name:state.PendingName,version:actionVersion};
+    $("replaceDetails").textContent="Запуск заменит действующее подключение публикации «"+(state.PendingName||state.PendingPublication)+"». Предыдущее подключение перестанет обновлять эту страницу.";
+    $("replaceDialog").showModal();
+  }else start();
+});
+$("cancelReplace").addEventListener("click",()=>$("replaceDialog").close());
+$("replaceDialog").addEventListener("close",()=>{replaceTarget=null});
+$("confirmReplace").addEventListener("click",()=>{
+  const confirmed=replaceTarget&&state.PendingReplace&&state.PendingPublication===replaceTarget.id&&state.PendingName===replaceTarget.name&&actionVersion===replaceTarget.version;
+  $("replaceDialog").close();if(confirmed)start(true);
+});
 $("stop").addEventListener("click",()=>action("/stop",{}));
 $("exit").addEventListener("click",()=>{
-  if(busy||exited||disconnected||!state)return;
+  if(busy||exited||disconnected||!state||state.Connecting)return;
   const resume=state.ResumeEnabled?"Автовозобновление включено: при следующем запуске синхронизация может начаться снова.":"Автовозобновление выключено: синхронизацию нужно будет запустить вручную.";
   const startup=state.StartupEnabled?"Автозапуск Windows включён: программа может снова открыться при следующем входе в Windows.":"Автозапуск Windows выключен.";
   $("exitDetails").textContent="Сохранённое подключение и настройки останутся. "+resume+" "+startup;
@@ -204,7 +286,18 @@ $("exit").addEventListener("click",()=>{
 });
 $("cancelExit").addEventListener("click",()=>$("exitDialog").close());
 $("confirmExit").addEventListener("click",()=>{$("exitDialog").close();action("/exit",{})});
-refresh();setInterval(refresh,1500);
+function openConnection(){
+  if(!location.hash.startsWith("#connect="))return false;
+  const ticket=location.hash.slice("#connect=".length);
+  history.replaceState(null,"",location.pathname+location.search);
+  if(!/^[A-Za-z0-9_-]{43}$/.test(ticket)){error("Ссылка подключения недействительна. Откройте подключение из панели SwimTab снова.");return false}
+  if(busy||exited){error("Агент занят. Откройте подключение из панели SwimTab снова.");return false}
+  action("/connect/preview",{Ticket:ticket});
+  return true;
+}
+window.addEventListener("hashchange",openConnection);
+if(!openConnection())refresh();
+setInterval(refresh,1500);
 </script>
 </body>
 </html>
