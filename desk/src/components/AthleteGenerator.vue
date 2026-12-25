@@ -83,7 +83,7 @@ function stopWatching(message = ''): void {
 
 const validPreview = computed(() => Boolean(summary.value && reviewId.value))
 const pageUrl = computed(() => 'https://swimtab.ru/' + props.publication.id.split('/').map(encodeURIComponent).join('/') + '/athletes.html')
-const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.5/SwimTab-Sync-Setup.exe'
+const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.6/SwimTab-Sync-Setup.exe'
 const agentUrl = 'http://127.0.0.1:18765/'
 
 function reset(): void {
@@ -127,9 +127,10 @@ async function loadStatus(restoreName = false): Promise<void> {
       existing.value = result.published
       if (restoreName) {
         expectedName.value = result.live_expected_name ?? props.publication.title
-        source.value = result.live_connected || result.source === 'live-info' ? 'live-info' : 'lenex'
+        source.value = result.source ?? (result.live_connected ? 'live-info' : 'lenex')
       }
       if (result.live_connected === false) liveToken.value = ''
+      if (watchingFile.value && result.source === 'live-info') stopWatching('Автообновление остановлено: источник публикации изменился.')
     }
   } catch (error) {
     if (sequence === generation && request === statusRequest) {
@@ -152,7 +153,7 @@ async function refreshLiveStatus(): Promise<void> {
     statusError.value = ''
     existing.value = result.published
     if (!result.live_connected) liveToken.value = ''
-    if (watchingFile.value && (result.live_connected || result.source === 'live-info')) stopWatching('Автообновление остановлено: источник публикации изменился.')
+    if (watchingFile.value && result.source === 'live-info') stopWatching('Автообновление остановлено: источник публикации изменился.')
   } catch {
     if (sequence === generation && request === statusRequest && !controlsBusy.value) statusError.value = 'Не удалось обновить состояние. Последние данные могут быть устаревшими.'
   } finally { statusPolling = false }
@@ -248,7 +249,7 @@ async function createLiveToken(): Promise<void> {
 
 async function revokeLiveToken(): Promise<void> {
   if (props.demo || controlsBusy.value || !status.value?.live_connected || statusError.value) return
-  if (!window.confirm('Отключить Live Info? Новые данные перестанут поступать, опубликованная страница останется доступной.')) return
+  if (!window.confirm('Отозвать старый ключ соревнования? Агенты с этим ключом потеряют доступ. Общий ключ Sync и опубликованная страница сохранятся.')) return
   const sequence = generation
   liveBusy.value = true
   liveError.value = ''
@@ -383,7 +384,7 @@ async function publish(): Promise<void> {
     if (sequence !== generation || props.publication.id !== publicationId) return
     status.value = currentStatus
     statusError.value = ''
-    if (currentStatus.live_connected && !window.confirm('Публикация из файла отключит Live Info и его ключ. Перейти на файл?')) return
+    if ((currentStatus.live_connected || currentStatus.source === 'live-info') && !window.confirm('Опубликовать данные из файла? Если SwimTab Sync продолжает работать, он может обновить страницу позже. Ключ подключения сохранится.')) return
     saved.value = false
     const response = await api<Published>('/athletes/publish', 'POST', {
       publication_id: publicationId, review_id: reviewId.value,
@@ -392,7 +393,6 @@ async function publish(): Promise<void> {
     existing.value = response.published
     saved.value = true
     publishedSignature = signature(chosenFile.value)
-    liveToken.value = ''
     await loadStatus()
   } catch (error) {
     if (sequence === generation) apiError.value = errorText(error)
@@ -407,7 +407,7 @@ function toggleWatching(): void {
     return
   }
   if (!fileHandle.value || !saved.value || !publishedSignature || controlsBusy.value) return
-  if (statusError.value || status.value?.live_connected || status.value?.source === 'live-info') {
+  if (statusError.value || status.value?.source === 'live-info') {
     watchMessage.value = 'Сначала проверьте состояние публикации и выберите обновление из файла.'
     return
   }
@@ -446,7 +446,7 @@ async function pollFile(): Promise<void> {
     if (signature(await handle.getFile()) !== nextSignature || !current()) return
     const currentStatus = await api<Status>('/athletes/status?publication_id=' + encodeURIComponent(publicationId))
     if (!current()) return
-    if (currentStatus.live_connected || currentStatus.source === 'live-info') throw new Error('Включён Live Info. Выберите способ публикации вручную.')
+    if (currentStatus.source === 'live-info') throw new Error('Источник публикации изменился на Live Info. Выберите способ публикации вручную.')
     const published = await api<Published>('/athletes/publish', 'POST', {
       publication_id: publicationId, review_id: result.review_id,
     })
@@ -460,7 +460,6 @@ async function pollFile(): Promise<void> {
     publishedSignature = nextSignature
     observedSignature = ''
     watchMessage.value = 'Страница автоматически обновлена. Продолжаем следить за файлом.'
-    liveToken.value = ''
     await loadStatus()
   } catch (error) {
     if (current()) stopWatching('Автообновление остановлено: ' + errorText(error))
@@ -525,8 +524,8 @@ async function pollFile(): Promise<void> {
         <p class="maker-results">{{ summary.result_records }} записей результатов · {{ summary.heat_times }} стартов с точным временем заплыва<span v-if="summary.relay_starts"> · {{ summary.relay_starts }} эстафет</span></p>
         <ul v-if="summary.warnings.length" class="maker-warnings"><li v-for="warning in summary.warnings" :key="warning"><IconInfoCircle :size="15" aria-hidden="true" /> {{ warning }}</li></ul>
         <template v-if="!saved">
-          <p v-if="status?.live_connected" class="maker-warning">Публикация из файла отключит Live Info. Следующие обновления — из файла.</p>
-          <button type="button" class="primary-button maker-publish" :disabled="!validPreview || controlsBusy || demo" @click="publish">{{ busy ? 'Публикуем…' : status?.live_connected ? 'Перейти на файл и обновить' : existing ? 'Обновить страницу' : 'Опубликовать страницу' }}</button>
+          <p class="maker-hint">Публикация из файла не отзывает ключ. Если SwimTab Sync работает, он может обновить страницу позже.</p>
+          <button type="button" class="primary-button maker-publish" :disabled="!validPreview || controlsBusy || demo" @click="publish">{{ busy ? 'Публикуем…' : existing ? 'Обновить страницу' : 'Опубликовать страницу' }}</button>
         </template>
         <p v-else class="maker-success" role="status"><IconCircleCheck :size="17" aria-hidden="true" /> Данные успешно опубликованы.</p>
       </section>
@@ -544,22 +543,25 @@ async function pollFile(): Promise<void> {
     <template v-else>
       <section class="maker-step" aria-labelledby="maker-agent-heading">
         <h4 id="maker-agent-heading">Подключить SwimTab Sync</h4>
-        <p class="maker-muted maker-compact">Запустите Live Info и SwimTab Sync на компьютере с Meet Manager. Откройте страницу агента в браузере, проверьте соревнование и запустите синхронизацию.</p>
-        <button type="button" class="primary-button maker-publish maker-primary-link" :disabled="controlsBusy || demo" @click="openAgent">{{ liveBusy ? 'Подготавливаем…' : 'Открыть SwimTab Sync' }} <IconArrowUpRight :size="15" /></button>
-        <p class="maker-hint">Действующее подключение будет заменено только после подтверждения в программе.</p>
-        <p v-if="connectError" class="maker-error" role="alert">{{ connectError }}</p>
+        <p class="maker-muted maker-compact">Запустите Live Info и SwimTab Sync на компьютере с Meet Manager. Введите общий ключ в настройках агента, выберите соревнование и запустите синхронизацию.</p>
+        <a v-if="!demo" class="primary-button maker-publish maker-primary-link" :href="agentUrl" target="_blank" rel="noopener noreferrer">Открыть SwimTab Sync <IconArrowUpRight :size="15" /></a>
+        <button v-else type="button" class="primary-button maker-publish" disabled>Открыть SwimTab Sync</button>
+        <p v-if="!demo" class="maker-hint">Общий ключ создаётся в разделе <a href="#settings">Системные параметры</a>.</p>
         <div v-if="!demo" class="maker-agent-links maker-secondary-link">
           <p class="maker-muted maker-compact">Если программа ещё не установлена, скачайте установщик для Windows.</p>
-          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.5 для Windows <IconArrowUpRight :size="14" /></a>
+          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.6 для Windows <IconArrowUpRight :size="14" /></a>
         </div>
       </section>
 
       <details class="maker-details" :open="Boolean(liveToken) || undefined">
-        <summary>Настройки подключения</summary>
+        <summary>Настройки подключения (старые версии)</summary>
         <label class="maker-field" for="maker-live-name">Название соревнования в Meet Manager</label>
         <input id="maker-live-name" v-model="expectedName" class="maker-text-input" :disabled="controlsBusy || demo" autocomplete="off" />
         <p v-if="status?.live_expected_name && status.live_expected_name !== expectedName" class="maker-hint">Текущий ключ настроен на «{{ status.live_expected_name }}». Новое название применяется при следующем подключении.</p>
-        <p class="maker-muted">Если автоматическое подключение недоступно, создайте ключ вручную и вставьте его в SwimTab Sync. При замене старый ключ перестанет работать.</p>
+        <p class="maker-muted">Для версий SwimTab Sync без поддержки общего ключа используйте прежнее подключение к этому соревнованию.</p>
+        <button type="button" class="maker-watch-button" :disabled="controlsBusy || demo" @click="openAgent">{{ liveBusy ? 'Подготавливаем…' : 'Подключить старую версию Sync' }}</button>
+        <p v-if="connectError" class="maker-error" role="alert">{{ connectError }}</p>
+        <p class="maker-hint">При ручной замене ключа соревнования старый ключ перестанет работать.</p>
         <button type="button" class="maker-watch-button" :disabled="controlsBusy || demo || !expectedName.trim() || !status || Boolean(statusError)" @click="createLiveToken">{{ status?.live_connected ? 'Заменить ключ' : 'Создать ключ' }}</button>
         <template v-if="liveToken">
           <label class="maker-field" for="maker-live-token">Ключ — показывается только сейчас</label>
@@ -567,8 +569,8 @@ async function pollFile(): Promise<void> {
           <button type="button" class="maker-watch-button" @click="copyToken">{{ tokenCopied ? 'Ключ скопирован' : 'Скопировать ключ' }}</button>
           <p class="maker-hint">Вставьте ключ в SwimTab Sync и запустите синхронизацию. После закрытия карточки его нельзя будет посмотреть снова.</p>
         </template>
-        <button v-if="status?.live_connected" type="button" class="maker-watch-button maker-danger" :disabled="controlsBusy || demo || Boolean(statusError)" @click="revokeLiveToken">Отключить Live Info</button>
-        <p v-if="status?.live_connected" class="maker-hint">Отключение отзывает ключ, но сохраняет опубликованную страницу.</p>
+        <button v-if="status?.live_connected" type="button" class="maker-watch-button maker-danger" :disabled="controlsBusy || demo || Boolean(statusError)" @click="revokeLiveToken">Отозвать ключ соревнования</button>
+        <p v-if="status?.live_connected" class="maker-hint">Отзыв старого ключа не отключает общий ключ Sync и не удаляет страницу.</p>
       </details>
       <p v-if="liveError" class="maker-error" role="alert">{{ liveError }}</p>
 

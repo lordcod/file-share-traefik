@@ -1,6 +1,6 @@
 ﻿; SwimTab Sync — Inno Setup 6, current-user-only installer.
 ; Build (no installation/registry writes during compilation):
-; ISCC.exe /DAppVersion=0.2.5 /DSourceExe="C:\build\SwimTab-Sync.exe" /DOutputDir="C:\artifacts" SwimTab-Sync.iss
+; ISCC.exe /DAppVersion=0.2.6 /DSourceExe="C:\build\SwimTab-Sync.exe" /DOutputDir="C:\artifacts" SwimTab-Sync.iss
 ; Result: SwimTab-Sync-Setup.exe (stable download filename).
 ;
 ; Updating or uninstalling a running agent NEVER force-kills it. With clear
@@ -10,7 +10,7 @@
 ; migrated, deleted or modified by this script.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.5"
+  #define AppVersion "0.2.6"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\SwimTab-Sync.exe"
@@ -198,6 +198,21 @@ begin
     end;
 end;
 
+// Used solely by an explicitly approved in-app upgrade. Ordinary installs,
+// upgrades and uninstalls never start the agent automatically.
+function HasExplicitRestartAgent(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount() do
+    if CompareText(ParamStr(I), '/RESTARTAGENT') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+end;
+
 // Go's --installer-check performs local authenticated health verification
 // WITHOUT exposing an HTTP client to WinHTTP proxy or redirect settings.
 // Exit status: 0 = port absent, 2 = verified own agent, 1 = unknown or error.
@@ -286,6 +301,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OldStartup: String;
+  LaunchCode: Integer;
 begin
   if CurStep <> ssPostInstall then
     Exit;
@@ -301,6 +317,14 @@ begin
   end
   else if CurrentRunCommand(OldStartup) and IsKnownSwimTabStartup(OldStartup) then
     RegDeleteValue(HKCU, RunKey, RunValueName);
+
+  // Only an updater-confirmed silent upgrade requests background relaunch.
+  // This happens after successful extraction to {app}; existing --no-open
+  // means no browser popup, no new startup registry entry and no broad
+  // authorization of a different publication.
+  if WizardSilent() and HasExplicitRestartAgent() then
+    if not Exec(InstallExePath(), '--no-open', '', SW_HIDE, ewNoWait, LaunchCode) then
+      Log('SwimTab Sync was updated but could not be restarted automatically.');
 end;
 
 function InitializeUninstall(): Boolean;

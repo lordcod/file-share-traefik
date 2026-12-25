@@ -18,6 +18,8 @@ const tokens = new Map()
 let created = 0, revoked = 0, connects = 0
 const tickets = []
 let published = false, bound = false, lastSeen = null
+let systemConfigured = false, systemCreated = 0, systemRevoked = 0
+let role = 'admin'
 try {
   page.on('pageerror', error => issues.push(error.message))
   await page.addInitScript(() => {
@@ -29,7 +31,7 @@ try {
   const openAgent = async (ticketIndex) => {
     const [tab] = await Promise.all([
       page.context().waitForEvent('page'),
-      page.getByRole('button', { name: 'Открыть SwimTab Sync', exact: true }).click(),
+      page.getByRole('button', { name: 'Подключить старую версию Sync', exact: true }).click(),
     ])
     await tab.waitForURL('http://127.0.0.1:18765/#connect=*')
     assert.equal(tab.url(), 'http://127.0.0.1:18765/#connect=' + tickets[ticketIndex])
@@ -40,9 +42,24 @@ try {
     const request = route.request()
     const url = new URL(request.url())
     let response
-    if (url.pathname === '/api/auth/me') response = { user: { id: 'test', username: 'test', role: 'admin' }, csrf_token: 'test-csrf' }
+    if (url.pathname === '/api/auth/me') response = { user: { id: 'test', username: 'test', role }, csrf_token: 'test-csrf' }
     else if (url.pathname === '/api/publications') response = { competitions: [first, second] }
     else if (url.pathname === '/api/files') response = { files: [] }
+    else if (url.pathname === '/api/athletes/live/system-key') {
+      assert.equal(role, 'admin')
+      if (request.method() === 'GET') response = { configured: systemConfigured }
+      else {
+        assert.equal(request.headers()['x-csrf-token'], 'test-csrf')
+        if (request.method() === 'POST') {
+          systemConfigured = true
+          response = { configured: true, token: String(++systemCreated).padStart(43, 'S') }
+        } else if (request.method() === 'DELETE') {
+          systemConfigured = false
+          systemRevoked++
+          response = { configured: false }
+        } else throw new Error('Unexpected system key method')
+      }
+    }
     else if (url.pathname === '/api/athletes/status') {
       const id = url.searchParams.get('publication_id')
       assert.ok([first.id, second.id].includes(id))
@@ -77,21 +94,54 @@ try {
   })
   await page.clock.install({ time: new Date('2026-12-25T10:00:00Z') })
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('button', { name: 'Системные параметры' }).click()
+  await page.getByText('Общий ключ ещё не создан', { exact: true }).waitFor()
+  const createSystem = page.getByRole('button', { name: 'Создать общий ключ' })
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.dismiss()), createSystem.click()])
+  assert.equal(systemCreated, 0)
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.accept()), createSystem.click()])
+  const systemKey = page.getByLabel('Общий ключ — показывается только сейчас')
+  await systemKey.waitFor()
+  assert.equal(await systemKey.inputValue(), 'S'.repeat(42) + '1')
+  await page.getByRole('button', { name: 'Скопировать общий ключ' }).click()
+  await page.getByRole('button', { name: 'Ключ скопирован', exact: true }).waitFor()
+  assert.equal(await page.evaluate(() => window.copiedToken), 'S'.repeat(42) + '1')
+  assert.equal(await page.getByRole('link', { name: 'Открыть SwimTab Sync' }).getAttribute('href'), 'http://127.0.0.1:18765/')
+  assert.equal(await page.getByRole('link', { name: 'Скачать установщик 0.2.6 для Windows' }).getAttribute('href'), 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.6/SwimTab-Sync-Setup.exe')
+  await page.getByRole('button', { name: 'Публикации', exact: true }).click()
+  await page.getByRole('button', { name: 'Системные параметры' }).click()
+  await page.getByText('Общий ключ настроен', { exact: true }).waitFor()
+  assert.equal(await systemKey.count(), 0, 'GET must not retrieve plaintext key')
+  const replaceSystem = page.getByRole('button', { name: 'Заменить общий ключ' })
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.dismiss()), replaceSystem.click()])
+  assert.equal(systemCreated, 1)
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.accept()), replaceSystem.click()])
+  await systemKey.waitFor()
+  assert.equal(await systemKey.inputValue(), 'S'.repeat(42) + '2')
+  const revokeSystem = page.getByRole('button', { name: 'Отозвать общий ключ' })
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.dismiss()), revokeSystem.click()])
+  assert.equal(systemRevoked, 0)
+  await page.getByRole('button', { name: 'Публикации', exact: true }).click()
   await page.getByRole('button', { name: /Кубок Водный/ }).click()
   await page.getByRole('tab', { name: 'Мой старт' }).click()
   assert.equal(await page.getByRole('button', { name: /Из файла LENEX/ }).getAttribute('aria-pressed'), 'true')
   await page.getByRole('button', { name: /Непрерывно Live Info/ }).click()
+  const [direct] = await Promise.all([page.context().waitForEvent('page'), page.getByRole('link', { name: 'Открыть SwimTab Sync', exact: true }).click()])
+  await direct.waitForURL('http://127.0.0.1:18765/')
+  assert.equal(await direct.evaluate(() => window.opener), null)
+  await direct.close()
+  assert.equal(connects, 0, 'common key path must not issue an event-specific ticket')
   const download = page.getByRole('link', { name: /Скачать SwimTab Sync.*для Windows/ })
   await download.waitFor()
   assert.equal(await download.getAttribute('href'),
-    'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.5/SwimTab-Sync-Setup.exe')
+    'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.6/SwimTab-Sync-Setup.exe')
   assert.equal(await page.getByText('URL синхронизации', { exact: true }).isVisible(), false)
   const name = page.getByLabel('Название соревнования в Meet Manager', { exact: true })
-  await page.getByText('Настройки подключения', { exact: true }).click()
+  await page.getByText('Настройки подключения (старые версии)', { exact: true }).click()
   await name.fill('Название из Meet Manager')
   await page.getByRole('button', { name: /Из файла LENEX/ }).click()
   await page.getByRole('button', { name: /Непрерывно Live Info/ }).click()
-  await page.getByText('Настройки подключения', { exact: true }).click()
+  await page.getByText('Настройки подключения (старые версии)', { exact: true }).click()
   assert.equal(await name.inputValue(), 'Название из Meet Manager')
   assert.equal(created, 0)
   assert.equal(connects, 0)
@@ -125,16 +175,16 @@ try {
   await page.getByRole('button', { name: /Кубок Зимний/ }).click()
   await page.getByRole('button', { name: /Непрерывно Live Info/ }).click()
   await page.getByText('Страница ещё не опубликована', { exact: true }).waitFor()
-  await page.getByText('Настройки подключения', { exact: true }).click()
+  await page.getByText('Настройки подключения (старые версии)', { exact: true }).click()
   assert.equal(await name.inputValue(), second.title)
   assert.equal(await token.count(), 0)
   assert.equal(await page.locator('a[href*="#connect="]').count(), 0)
   await page.getByRole('button', { name: /Кубок Водный/ }).click()
   await page.getByText('Страница ещё не опубликована', { exact: true }).waitFor()
   assert.equal(await page.getByRole('button', { name: /Непрерывно Live Info/ }).getAttribute('aria-pressed'), 'true')
-  await page.getByRole('button', { name: 'Открыть SwimTab Sync', exact: true }).waitFor()
+  await page.getByRole('link', { name: 'Открыть SwimTab Sync', exact: true }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Заменить ключ' }).isVisible(), false)
-  await page.getByText('Настройки подключения', { exact: true }).click()
+  await page.getByText('Настройки подключения (старые версии)', { exact: true }).click()
   assert.equal(await name.inputValue(), 'Название из Meet Manager')
   assert.equal(await token.count(), 0)
   bound = true
@@ -148,17 +198,28 @@ try {
   assert.doesNotMatch(await publicationStatus.innerText(), /сигнал|ключ|агент/i)
   await page.clock.runFor(130000)
   assert.doesNotMatch(await publicationStatus.innerText(), /сигнал|ключ|агент/i)
-  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.dismiss()), page.getByRole('button', { name: 'Отключить Live Info', exact: true }).click()])
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.dismiss()), page.getByRole('button', { name: 'Отозвать ключ соревнования', exact: true }).click()])
   assert.equal(revoked, 0)
-  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.accept()), page.getByRole('button', { name: 'Отключить Live Info', exact: true }).click()])
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.accept()), page.getByRole('button', { name: 'Отозвать ключ соревнования', exact: true }).click()])
   await page.getByRole('button', { name: 'Создать ключ', exact: true }).waitFor()
   await page.getByText('Страница опубликована', { exact: true }).waitFor()
   assert.ok(await page.locator('.athlete-maker').evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Narrow panel must not overflow')
   assert.equal(created, 2)
   assert.equal(revoked, 1)
   assert.equal(connects, 3)
+  await page.getByRole('button', { name: 'Системные параметры' }).click()
+  await page.getByText('Общий ключ настроен', { exact: true }).waitFor()
+  await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.accept()), revokeSystem.click()])
+  await page.getByText('Общий ключ ещё не создан', { exact: true }).waitFor()
+  assert.equal(systemRevoked, 1)
+  assert.equal(await systemKey.count(), 0)
+  role = 'viewer'
+  await page.goto(`http://127.0.0.1:${port}/?role-test=1#settings`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('heading', { name: /Соревнования/ }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Системные параметры' }).count(), 0)
+  assert.equal(await page.getByRole('heading', { name: 'Общий ключ SwimTab Sync' }).count(), 0)
   assert.deepEqual(issues, [])
-  console.log('Panel: ordinary local browser tab, fresh one-time fragment per click, no rotation or fake success, manual key lifecycle, publication isolation, simplified status, narrow layout')
+  console.log('Panel: admin-only system key lifecycle, direct local browser, legacy tickets and manual key, publication isolation, simplified status, narrow layout')
 } finally {
   await browser.close()
 }

@@ -77,7 +77,7 @@ func WatchAgent(ctx context.Context, a *agent, options WatchOptions) {
 // The meet-switch path from syncLoop uses failed + ErrorCode=0 and clears the
 // prior SourceVerified flag; only that failed state is recoverable here.
 func watchEligibleLocked(a *agent) (source, phase string, previous MeetIdentity, ok bool) {
-	if a.activeLocked() || a.pendingTicket != "" || a.state.Connecting ||
+	if a.updating || a.state.GlobalKeyChecking || a.activeLocked() || a.pendingTicket != "" || a.state.Connecting ||
 		a.state.Phase == "detecting" {
 		return "", "", MeetIdentity{}, false
 	}
@@ -121,7 +121,7 @@ func watchSameDisplay(old, current MeetIdentity) bool {
 // can be used to publish. resumeSaved() performs its own source validation
 // again before the first send; Stop disarms that saved config under the lock.
 func watchCanResumeLocked(a *agent) bool {
-	if a.activeLocked() || a.state.Connecting || a.pendingTicket != "" ||
+	if a.updating || a.state.GlobalKeyChecking || a.activeLocked() || a.state.Connecting || a.pendingTicket != "" ||
 		a.state.Phase != "ready" || !a.state.SourceVerified ||
 		!a.state.SourceReady || !a.state.SavedUsable || a.saved == nil ||
 		!a.saved.Resume || !a.saved.valid() || a.saved.Source != a.state.Source ||
@@ -190,6 +190,22 @@ func watchResumeIfArmed(ctx context.Context, a *agent, opts WatchOptions) {
 		return
 	}
 	a.mu.Lock()
+	// Global Resume explicitly authorizes continued discovery on the same
+	// source, including a new meet only if its title/date match is unique.
+	// Legacy saved keys remain tied to the exact saved publication.
+	if !a.updating && !a.state.GlobalKeyChecking && !a.activeLocked() && !a.state.Connecting &&
+		a.pendingTicket == "" && a.state.Phase == "ready" && a.state.SourceVerified && a.state.SourceReady &&
+		a.saved != nil && a.saved.Resume && a.saved.valid() && a.saved.GlobalID != "" &&
+		a.global != nil && a.global.ID == a.saved.GlobalID && a.saved.Source == a.state.Source {
+		target := a.globalTargetLocked()
+		if target != "" && (target != a.saved.PublicationID || !identityEqual(a.saved.Identity, a.identity)) {
+			// startLocked rechecks the match, disarms the old persisted binding,
+			// and arms the new one only after the first successful send.
+			_ = a.startLocked(target, "", true, true)
+			a.mu.Unlock()
+			return
+		}
+	}
 	approved := watchCanResumeLocked(a)
 	a.mu.Unlock()
 	if approved && ctx.Err() == nil {

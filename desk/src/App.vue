@@ -18,6 +18,7 @@ import {
   IconLogout,
   IconFolder,
   IconFile,
+  IconSettings,
 } from '@tabler/icons-vue'
 import {
   TabsContent,
@@ -29,6 +30,7 @@ import AccessMatrix from './components/AccessMatrix.vue'
 import LiveAccessMatrix from './components/LiveAccessMatrix.vue'
 import EventsDemo from './components/EventsDemo.vue'
 import AthleteGenerator from './components/AthleteGenerator.vue'
+import SystemSettings from './components/SystemSettings.vue'
 import { api, ApiError, demoMode, errorText, onUnauthorized, readList, setCsrf, type FileEntry, type Session, type User } from './api'
 import {
   CATALOG_URL,
@@ -39,11 +41,11 @@ import {
   type Competition,
 } from './catalog'
 
-type Screen = 'publications' | 'access' | 'events'
+type Screen = 'publications' | 'access' | 'events' | 'settings'
 
 function screenFromHash(): Screen {
   const hash = window.location.hash.slice(1)
-  return hash === 'access' || hash === 'events' ? hash : 'publications'
+  return hash === 'access' || hash === 'events' || hash === 'settings' ? hash : 'publications'
 }
 
 const screen = ref<Screen>(screenFromHash())
@@ -63,6 +65,7 @@ const authError = ref('')
 const username = ref('')
 const password = ref('')
 const canManage = computed(() => demoMode || user.value?.role === 'admin')
+const canSettings = computed(() => !demoMode && user.value?.role === 'admin')
 const authenticated = computed(() => demoMode || !!user.value)
 const files = ref<FileEntry[]>([])
 const filePath = ref('')
@@ -127,7 +130,7 @@ async function loadCatalog(): Promise<void> {
 function onHashChange(): void {
   const target = screenFromHash()
   if (target !== 'access') focusedPublication.value = null
-  screen.value = target === 'access' && !canManage.value ? 'publications' : target
+  screen.value = (target === 'access' && !canManage.value) || (target === 'settings' && !canSettings.value) ? 'publications' : target
 }
 
 function clearSession(): void {
@@ -230,7 +233,7 @@ async function copyText(value: string): Promise<void> {
 }
 
 function navigateTo(target: Screen, preserveFocus = false): void {
-  if (target === 'access' && !canManage.value) return
+  if ((target === 'access' && !canManage.value) || (target === 'settings' && !canSettings.value)) return
   if (!preserveFocus) focusedPublication.value = null
   screen.value = target
   window.location.hash = target === 'publications' ? '' : target
@@ -301,6 +304,7 @@ function goToAccessForSelected(): void {
           <button type="button" :class="{ active: screen === 'publications' }" :aria-current="screen === 'publications' ? 'page' : undefined" @click="navigateTo('publications')"><IconSwimming :size="18" :stroke="1.7" /> Публикации</button>
           <button v-if="canManage" type="button" :class="{ active: screen === 'access' }" :aria-current="screen === 'access' ? 'page' : undefined" @click="navigateTo('access')"><IconKey :size="18" :stroke="1.7" /> Доступы</button>
           <button type="button" :class="{ active: screen === 'events' }" :aria-current="screen === 'events' ? 'page' : undefined" @click="navigateTo('events')"><IconHistory :size="18" :stroke="1.7" /> События</button>
+          <button v-if="canSettings" type="button" :class="{ active: screen === 'settings' }" :aria-current="screen === 'settings' ? 'page' : undefined" @click="navigateTo('settings')"><IconSettings :size="18" :stroke="1.7" /> Системные параметры</button>
         </nav>
 
         <div class="topbar-end">
@@ -459,6 +463,12 @@ function goToAccessForSelected(): void {
         <LiveAccessMatrix v-else :competitions="competitions" :focus-publication="focusedPublication" :current-user-id="user?.id" />
       </main>
 
+      <main v-else-if="screen === 'settings' && canSettings" class="page-body" aria-labelledby="page-title">
+        <div class="page-heading compact-heading">
+          <div><h1 id="page-title">Системные параметры</h1><p class="lead">Общие настройки SwimTab Panel.</p></div>
+        </div>
+        <SystemSettings />
+      </main>
       <main v-else class="page-body events-page" aria-labelledby="page-title">
         <div class="page-heading compact-heading">
           <div>

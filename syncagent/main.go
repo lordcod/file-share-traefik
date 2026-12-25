@@ -96,6 +96,41 @@ func (s sender) Heartbeat(ctx context.Context, publicationID, token string) (sen
 	return s.request(ctx, strings.TrimSuffix(s.endpoint, "/sync")+"/heartbeat", token, body, true)
 }
 
+// Validate the installation-wide key without publishing or selecting a meet.
+// The server must explicitly confirm the global scope; a legacy publication
+// key must never be treated as an installation-wide authorization.
+func (s sender) CheckGlobalKey(ctx context.Context, token string) error {
+	if !tokenPattern.MatchString(token) {
+		return errors.New("Введите общий ключ SwimTab из системных параметров панели.")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	endpoint := strings.TrimSuffix(s.endpoint, "/sync") + "/key/check"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader("{}"))
+	if err != nil {
+		return errors.New("Не удалось проверить общий ключ.")
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return errors.New("Не удалось связаться с SwimTab. Повторите проверку ключа.")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return errors.New("Общий ключ недействителен. Проверьте его в системных параметрах панели.")
+	}
+	var result struct {
+		Valid bool   `json:"valid"`
+		Scope string `json:"scope"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) != nil || !result.Valid || result.Scope != "global" {
+		return errors.New("Сервер не подтвердил общий ключ. Сохранённое подключение не изменено.")
+	}
+	return nil
+}
+
 func (s sender) request(ctx context.Context, endpoint, token string, body []byte, heartbeat bool) (sendReceipt, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -249,6 +284,7 @@ func run() error {
 	}
 	defer listener.Close()
 	store, _ := platformStore()
+	globalStore, _ := platformGlobalStore()
 	startupOn, startupErr := startupEnabled()
 	var startup func(bool) error
 	if startupErr == nil {
@@ -264,12 +300,14 @@ func run() error {
 		},
 		previewConnect: remote.PreviewConnect, claimConnect: remote.ClaimConnect,
 		store: store, startup: startup, startupOn: startupOn,
+		globalStore: globalStore, checkGlobalKey: remote.CheckGlobalKey,
 		interval: syncInterval, maxBackoff: maxBackoff,
 	}, cancel)
 	if err != nil {
 		return err
 	}
-	server := &http.Server{Handler: agent, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 90 * time.Second, IdleTimeout: 30 * time.Second}
+	updates := newUpdateController(ctx, agent)
+	server := &http.Server{Handler: updates, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 90 * time.Second, IdleTimeout: 30 * time.Second}
 	trayCleanup, trayErr := startTray(ctx, func() {
 		if err := openUI(); err != nil {
 			showLaunchError("Не удалось открыть браузер.")
@@ -286,6 +324,7 @@ func run() error {
 		agent.resumeSaved()
 	}
 	go WatchAgent(ctx, agent, WatchOptions{AllowResume: connectTicket == ""})
+	go updates.run()
 	go func() {
 		<-ctx.Done()
 		agent.shutdown()

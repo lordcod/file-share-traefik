@@ -415,7 +415,12 @@ def test_live_connect_expiry_supersession_and_revocation(prepared, monkeypatch):
     ticket = issue()['ticket']
     review = client.post('/api/athletes/check', json=payload()).json()
     assert client.post('/api/athletes/publish', json={**target, 'review_id': review['review_id']}).status_code == 200
-    assert_invalid(ticket)
+    # LENEX is an equal source: it must never revoke an unrelated Live Info
+    # ticket (manual revoke, rotation and session logout still do).
+    kept = client.post(base + '/preview', json={'ticket': ticket})
+    assert kept.status_code == 200
+    assert kept.json()['live_connected']
+    assert client.post(base + '/claim', json={'ticket': ticket}).status_code == 409
     ticket = issue()['ticket']
     assert client.post('/api/auth/logout').status_code == 200
     assert_invalid(ticket)
@@ -492,6 +497,291 @@ def test_live_connect_first_claim_does_not_need_replace_confirmation(prepared):
     assert client.post('/api/athletes/live/heartbeat', json=target,
                        headers={'Authorization': 'Bearer ' + token}).status_code == 409
     assert not (folder / 'athletes.json').exists()
+
+
+def test_lenex_publication_retains_live_token_bound_identity_and_pending_ticket(prepared):
+    """LENEX never revokes Live Info, even during an existing pairing preview."""
+    from backend.db import closing_db
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    resources = sample_resources()
+    for session in resources['/globals']['sessions'] + resources['/events/bysession']['sessions']:
+        session['date'] = '2026-12-25'
+    token = client.post('/api/athletes/live/token',
+                        json={**target, 'expected_name': resources['/globals']['name']}).json()['token']
+    auth = {'Authorization': 'Bearer ' + token}
+    live = client.post('/api/athletes/live/sync', json={**target, 'resources': resources}, headers=auth)
+    assert live.status_code == 200, live.text
+    current = client.post('/api/athletes/live/connect', json=target).json()
+    ticket = current['ticket']
+    with TestClient(client.app) as agent:
+        assert agent.post('/api/athletes/live/connect/preview',
+                          json={'ticket': ticket, 'current_token': token}).json()['reusable']
+        with closing_db(root.parent / 'panel.sqlite3') as conn:
+            before = tuple(conn.execute('''SELECT token_hash,expected_name,identity_hash,
+                identity_number,identity_dates,created_at,last_seen_at FROM athlete_live_tokens''').fetchone())
+            pending = tuple(conn.execute('''SELECT publication_id,ticket_hash,session_hash,
+                expected_name,expires_at,previewed_at,previewed_token_hash,
+                previewed_live_name FROM athlete_live_connect_tickets''').fetchone())
+        checked = client.post('/api/athletes/check', json=payload()).json()
+        replaced = client.post('/api/athletes/publish', json={**target, 'review_id': checked['review_id']})
+        assert replaced.status_code == 200, replaced.text
+        assert json.loads((folder / 'athletes.json').read_bytes())['source'] == 'lenex'
+        with closing_db(root.parent / 'panel.sqlite3') as conn:
+            after = tuple(conn.execute('''SELECT token_hash,expected_name,identity_hash,
+                identity_number,identity_dates,created_at,last_seen_at FROM athlete_live_tokens''').fetchone())
+            after_pending = tuple(conn.execute('''SELECT publication_id,ticket_hash,session_hash,
+                expected_name,expires_at,previewed_at,previewed_token_hash,
+                previewed_live_name FROM athlete_live_connect_tickets''').fetchone())
+        assert after == before
+        assert after_pending == pending
+        reused = agent.post('/api/athletes/live/connect/claim',
+                            json={'ticket': ticket, 'current_token': token})
+        assert reused.status_code == 200, reused.text
+        assert reused.json()['token'] == token and reused.json()['reused']
+    assert client.get('/api/athletes/status?publication_id=2026/GNP/01').json()['live_bound']
+    live_again = client.post('/api/athletes/live/sync', json={**target, 'resources': resources}, headers=auth)
+    assert live_again.status_code == 200, live_again.text
+    assert json.loads((folder / 'athletes.json').read_bytes())['source'] == 'live-info'
+    assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+
+
+def test_global_system_key_admin_csrf_hash_only_rotation_and_revocation(prepared):
+    """System settings are the only place to issue or revoke the shared key."""
+    from backend.db import closing_db, write_transaction
+
+    client, root, folder = prepared
+    api = '/api/athletes/live/system-key'
+    check = '/api/athletes/live/key/check'
+    with TestClient(client.app) as anonymous:
+        assert anonymous.get(api).status_code == 401
+        assert anonymous.post(api).status_code == 401
+        assert anonymous.delete(api).status_code == 401
+        assert anonymous.post(check).status_code == 401
+    assert client.get(api).json() == {'configured': False}
+    assert client.get(api + '?token=plaintext-in-url').status_code == 400
+    assert client.post(api, headers={'X-CSRF-Token': ''}).status_code == 403
+    assert client.delete(api, headers={'X-CSRF-Token': ''}).status_code == 403
+    assert client.post(api, headers={'Origin': 'https://other.invalid'}).status_code == 403
+    with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+        conn.execute("UPDATE users SET role='viewer' WHERE username='admin'")
+    assert client.get(api).status_code == 403
+    assert client.post(api).status_code == 403
+    assert client.delete(api).status_code == 403
+    with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+        conn.execute("UPDATE users SET role='admin' WHERE username='admin'")
+    assert client.post(api + '?token=plaintext-in-url').status_code == 400
+    issued = client.post(api)
+    assert issued.status_code == 200 and issued.headers['cache-control'] == 'no-store'
+    secret = issued.json()['token']
+    assert re.fullmatch(r'[A-Za-z0-9_-]{43}', secret)
+    assert issued.json() == {'token': secret, 'configured': True}
+    assert client.get(api).json() == {'configured': True}
+    assert secret not in client.get(api).text
+    auth = {'Authorization': 'Bearer ' + secret}
+    with TestClient(client.app) as agent:
+        assert agent.post(check, headers=auth).json() == {'valid': True, 'scope': 'global'}
+        assert agent.post(check, headers=auth).headers['cache-control'] == 'no-store'
+        assert agent.post(check + '?token=secret', headers=auth).status_code == 400
+        assert agent.post(check, headers={'Authorization': 'Bearer invalid'}).status_code == 401
+        assert agent.post(check, headers={'Authorization': 'Bearer ' + 'x' * 43}).status_code == 401
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        row = conn.execute('SELECT * FROM athlete_live_system_key').fetchone()
+        assert row['singleton'] == 1
+        assert row['token_hash'] == hashlib.sha256(secret.encode()).hexdigest()
+        assert secret not in repr([tuple(r) for r in conn.execute('SELECT * FROM audit')])
+        assert conn.execute('SELECT count(*) FROM athlete_live_tokens').fetchone()[0] == 0
+    newer = client.post(api)
+    assert newer.status_code == 200
+    secret2 = newer.json()['token']
+    assert secret2 != secret
+    with TestClient(client.app) as agent:
+        assert agent.post(check, headers=auth).status_code == 401
+        assert agent.post(check, headers={'Authorization': 'Bearer ' + secret2}).status_code == 200
+    assert client.delete(api + '?token=secret').status_code == 400
+    assert client.delete(api).json() == {'configured': False}
+    assert client.get(api).json() == {'configured': False}
+    assert client.delete(api).json() == {'configured': False}
+    with TestClient(client.app) as agent:
+        assert agent.post(check, headers={'Authorization': 'Bearer ' + secret2}).status_code == 401
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert not conn.execute('SELECT 1 FROM athlete_live_system_key').fetchone()
+        audit_text = repr([tuple(row) for row in conn.execute('SELECT * FROM audit')])
+        assert secret not in audit_text and secret2 not in audit_text
+    assert not (folder / 'athletes.json').exists()
+
+
+def test_global_system_key_never_elevates_legacy_publication_key_or_ticket(prepared):
+    """Rotating/revoking a system key never modifies older per-meet credentials."""
+    from backend.db import closing_db
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, folder = prepared
+    target = {'publication_id': '2026/GNP/01'}
+    resources = sample_resources()
+    for session in resources['/globals']['sessions'] + resources['/events/bysession']['sessions']:
+        session['date'] = '2026-12-25'
+    legacy = client.post('/api/athletes/live/token',
+                         json={**target, 'expected_name': resources['/globals']['name']}).json()['token']
+    issued_ticket = client.post('/api/athletes/live/connect', json=target).json()['ticket']
+    with TestClient(client.app) as agent:
+        assert agent.post('/api/athletes/live/connect/preview',
+                          json={'ticket': issued_ticket, 'current_token': legacy}).json()['reusable']
+        assert agent.post('/api/athletes/live/key/check',
+                          headers={'Authorization': 'Bearer ' + legacy}).status_code == 401
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        old_row = tuple(conn.execute('SELECT * FROM athlete_live_tokens').fetchone())
+        old_ticket = tuple(conn.execute('SELECT * FROM athlete_live_connect_tickets').fetchone())
+    shared = client.post('/api/athletes/live/system-key').json()['token']
+    assert client.post('/api/athletes/live/key/check',
+                       headers={'Authorization': 'Bearer ' + shared}).status_code == 200
+    newer = client.post('/api/athletes/live/system-key').json()['token']
+    assert newer != shared
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert tuple(conn.execute('SELECT * FROM athlete_live_tokens').fetchone()) == old_row
+        assert tuple(conn.execute('SELECT * FROM athlete_live_connect_tickets').fetchone()) == old_ticket
+    with TestClient(client.app) as agent:
+        claimed = agent.post('/api/athletes/live/connect/claim',
+                             json={'ticket': issued_ticket, 'current_token': legacy})
+        assert claimed.status_code == 200
+        assert claimed.json()['token'] == legacy and claimed.json()['reused']
+    assert client.delete('/api/athletes/live/system-key').json()['configured'] is False
+    assert client.post('/api/athletes/live/key/check',
+                       headers={'Authorization': 'Bearer ' + newer}).status_code == 401
+    still_legacy = client.post('/api/athletes/live/sync',
+                               json={**target, 'resources': resources},
+                               headers={'Authorization': 'Bearer ' + legacy})
+    assert still_legacy.status_code == 200, still_legacy.text
+    assert json.loads((folder / 'athletes.json').read_bytes())['source'] == 'live-info'
+    assert client.get('/api/athletes/status?publication_id=2026/GNP/01').json()['live_bound']
+
+
+def test_global_sync_two_catalog_meets_independent_bindings_lenex_and_rotation(prepared):
+    """One manual key syncs two meets; LENEX/rotation cannot reset identity."""
+    from backend.db import closing_db
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, first_folder = prepared
+    catalog_path = root.parent / 'catalog.json'
+    catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+    first = catalog['competitions'][0]
+    first.update(title='Проверочный старт',
+                 sessionDates=['2026-12-25', '2026-12-27', '2026-12-28'])
+    second = {**first, 'id': '2026/GNP/02', 'code': '02',
+              'title': 'Другое соревнование',
+              'sessionDates': ['2026-12-29', '2026-12-30'],
+              'url': '/2026/GNP/02/index.html'}
+    catalog['competitions'].append(second)
+    catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+    second_folder = root / '2026' / 'GNP' / '02'
+    second_folder.mkdir(parents=True)
+    (second_folder / 'index.html').write_text('Another original meet', encoding='utf-8')
+    target_a, target_b = {'publication_id': first['id']}, {'publication_id': second['id']}
+    resources_a = sample_resources()
+    resources_b = json.loads(json.dumps(resources_a))
+    resources_b['/globals']['name'] = '   ДРУГОЕ    СОРЕВНОВАНИЕ '
+    resources_b['/globals']['city'] = 'Другой город'
+    for i, day in enumerate(('2026-12-29', '2026-12-30')):
+        resources_b['/globals']['sessions'][i]['date'] = day
+        resources_b['/events/bysession']['sessions'][i]['date'] = day
+    token = client.post('/api/athletes/live/system-key').json()['token']
+    auth = {'Authorization': 'Bearer ' + token}
+    sync_url = '/api/athletes/live/sync'
+    heartbeat = '/api/athletes/live/heartbeat'
+
+    assert client.post(heartbeat, json=target_a, headers=auth).status_code == 409
+    assert client.post(sync_url, json={**target_a, 'resources': resources_a}, headers=auth).status_code == 200
+    assert client.post(sync_url, json={**target_b, 'resources': resources_b}, headers=auth).status_code == 200
+    a_before = (first_folder / 'athletes.json').read_bytes()
+    b_before = (second_folder / 'athletes.json').read_bytes()
+    assert json.loads(a_before)['snapshot']['meet']['name'] == 'Проверочный старт'
+    assert json.loads(b_before)['snapshot']['meet']['name'].strip().casefold() == 'другое    соревнование'
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert conn.execute('SELECT count(*) FROM athlete_live_system_bindings').fetchone()[0] == 2
+        assert conn.execute('SELECT count(*) FROM athlete_live_tokens').fetchone()[0] == 0
+        bound_before = tuple(conn.execute('''SELECT identity_hash,identity_number,identity_dates,created_at
+            FROM athlete_live_system_bindings WHERE publication_id=?''', (target_a['publication_id'],)).fetchone())
+    admin_status = client.get('/api/athletes/status?publication_id=2026/GNP/01').json()
+    assert admin_status['live_connected'] and admin_status['live_bound']
+    assert admin_status['live_expected_name'] == 'Проверочный старт'
+    assert client.post(heartbeat, json=target_a, headers=auth).json()['published']
+    assert client.post(heartbeat, json=target_b, headers=auth).json()['published']
+    assert client.post(heartbeat + '?token=secret-in-url', json=target_a,
+                       headers=auth).status_code == 400
+    assert client.post(sync_url + '?token=secret-in-url',
+                       json={**target_a, 'resources': resources_a}, headers=auth).status_code == 400
+
+    # A globally scoped token is not authorized to send a different meet to
+    # a catalog path, even if its own date and year happen to fit.
+    assert client.post(sync_url, json={**target_a, 'resources': resources_b}, headers=auth).status_code == 409
+    assert client.post(sync_url, json={**target_b, 'resources': resources_a}, headers=auth).status_code == 409
+    other_date = json.loads(json.dumps(resources_b))
+    other_date['/globals']['sessions'][0]['date'] = '2026-12-27'
+    other_date['/globals']['sessions'][1]['date'] = '2026-12-28'
+    other_date['/events/bysession']['sessions'][0]['date'] = '2026-12-27'
+    other_date['/events/bysession']['sessions'][1]['date'] = '2026-12-28'
+    assert client.post(sync_url, json={**target_b, 'resources': other_date}, headers=auth).status_code == 422
+    assert client.post(sync_url, json={'publication_id': '2026/GNP/99',
+                                       'resources': resources_a}, headers=auth).status_code == 404
+    assert (first_folder / 'athletes.json').read_bytes() == a_before
+    assert (second_folder / 'athletes.json').read_bytes() == b_before
+    # A heartbeat must also stop if the catalog title or dates change since
+    # the last full verified snapshot, even though no resources are supplied.
+    first_title = first['title']
+    first['title'] = 'Переименованное соревнование'
+    catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+    assert client.post(heartbeat, json=target_a, headers=auth).status_code == 409
+    first['title'] = first_title
+    first_dates = first['sessionDates']
+    first['sessionDates'] = ['2026-12-25']
+    catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+    assert client.post(heartbeat, json=target_a, headers=auth).status_code == 409
+    first['sessionDates'] = first_dates
+    catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+    assert client.post(heartbeat, json=target_a, headers=auth).status_code == 200
+
+    # LENEX can take over the published snapshot, but must not invalidate
+    # either the global key or a previously bound publication.
+    reviewed = client.post('/api/athletes/check', json=payload()).json()
+    assert client.post('/api/athletes/publish',
+                       json={**target_a, 'review_id': reviewed['review_id']}).status_code == 200
+    assert json.loads((first_folder / 'athletes.json').read_bytes())['source'] == 'lenex'
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert tuple(conn.execute('''SELECT identity_hash,identity_number,identity_dates,created_at
+            FROM athlete_live_system_bindings WHERE publication_id=?''', (target_a['publication_id'],)).fetchone()) == bound_before
+    assert client.post('/api/athletes/live/key/check', headers=auth).status_code == 200
+    resumed = client.post(sync_url, json={**target_a, 'resources': resources_a}, headers=auth)
+    assert resumed.status_code == 200, resumed.text
+    assert json.loads((first_folder / 'athletes.json').read_bytes())['source'] == 'live-info'
+
+    # Manual rotation invalidates old shared credentials, but preserves
+    # independent meet identities. No new per-meet key is minted.
+    fresh_key = client.post('/api/athletes/live/system-key').json()['token']
+    fresh_auth = {'Authorization': 'Bearer ' + fresh_key}
+    assert client.post('/api/athletes/live/key/check', headers=auth).status_code == 401
+    assert client.post(sync_url, json={**target_a, 'resources': resources_a}, headers=auth).status_code == 401
+    assert client.post(heartbeat, json=target_a, headers=fresh_auth).status_code == 200
+    assert client.post(heartbeat, json=target_b, headers=fresh_auth).status_code == 200
+    # This fixture repeats one athlete result in several age groups. Update
+    # all observations so consensus can confidently publish the new time.
+    for group in resources_a['/results/9001']['agegroups']:
+        for result in group['results']:
+            result['swimtime'] = '29.89'
+    changed = client.post(sync_url, json={**target_a, 'resources': resources_a}, headers=fresh_auth)
+    assert changed.status_code == 200 and changed.json()['changed']
+    assert any(s['result'] == '29.89' for s in json.loads(
+        (first_folder / 'athletes.json').read_bytes())['snapshot']['starts'])
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert conn.execute('SELECT count(*) FROM athlete_live_tokens').fetchone()[0] == 0
+        assert tuple(conn.execute('''SELECT identity_hash,identity_number,identity_dates,created_at
+            FROM athlete_live_system_bindings WHERE publication_id=?''', (target_a['publication_id'],)).fetchone()) == bound_before
+    assert client.delete('/api/athletes/live/system-key').status_code == 200
+    assert client.post(heartbeat, json=target_a, headers=fresh_auth).status_code == 401
+    assert client.post(sync_url, json={**target_b, 'resources': resources_b}, headers=fresh_auth).status_code == 401
+    assert (first_folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+    assert (second_folder / 'index.html').read_text(encoding='utf-8') == 'Another original meet'
 
 
 def test_live_connect_end_to_end_synthetic_sync_reuse_and_refresh(prepared):
@@ -1042,8 +1332,10 @@ def test_live_token_identity_revoke_and_equal_sources(prepared):
     review = client.post('/api/athletes/check', json=payload()).json()
     assert client.post('/api/athletes/publish', json={**target, 'review_id': review['review_id']}).status_code == 200
     status = client.get(status_url).json()
-    assert status['source'] == 'lenex' and not status['live_connected']
-    assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 401
+    assert status['source'] == 'lenex' and status['live_connected']
+    assert not status['live_bound']  # newly rotated manual token is still unbound
+    assert client.post('/api/athletes/live/sync', json=body, headers=auth).status_code == 200
+    assert client.get(status_url).json()['source'] == 'live-info'
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
 
 

@@ -13,6 +13,7 @@ type pairing struct {
 	PublicationID string
 	Identity      MeetIdentity
 	Token         string
+	GlobalID      string `json:",omitempty"`
 	Resume        bool
 }
 
@@ -22,7 +23,8 @@ func (p pairing) valid() bool {
 	// those fields when loading older DPAPI files, but do not require them for
 	// new pairings: sessions and programme identifiers can be renumbered.
 	return err == nil && base == p.Source && p.PublicationID != "" &&
-		tokenPattern.MatchString(p.Token) && normalizeText(p.Identity.Name) != "" &&
+		((p.GlobalID == "" && tokenPattern.MatchString(p.Token)) ||
+			(p.Token == "" && globalIDPattern.MatchString(p.GlobalID))) && normalizeText(p.Identity.Name) != "" &&
 		len(p.Identity.Dates) > 0
 }
 
@@ -36,7 +38,57 @@ type configStore struct {
 	protect, unprotect func([]byte) ([]byte, error)
 }
 
+type globalCredential struct {
+	Token string
+	ID    string
+}
+
+func (g globalCredential) valid() bool {
+	return tokenPattern.MatchString(g.Token) && globalIDPattern.MatchString(g.ID)
+}
+
+type globalKeyStore interface {
+	Load() (*globalCredential, error)
+	Save(globalCredential) error
+	Clear() error
+}
+
+type globalConfigStore struct{ configStore }
+
+func (s globalConfigStore) Load() (*globalCredential, error) {
+	plain, err := s.loadPlain()
+	if err != nil || plain == nil {
+		return nil, err
+	}
+	defer clear(plain)
+	var g globalCredential
+	if json.Unmarshal(plain, &g) != nil || !g.valid() {
+		return nil, errors.New("invalid global credential")
+	}
+	return &g, nil
+}
+
+func (s globalConfigStore) Save(g globalCredential) error {
+	if !g.valid() {
+		return errors.New("invalid global credential")
+	}
+	return s.saveValue(g)
+}
+
 func (s configStore) Load() (*pairing, error) {
+	plain, err := s.loadPlain()
+	if err != nil || plain == nil {
+		return nil, err
+	}
+	defer clear(plain)
+	var p pairing
+	if json.Unmarshal(plain, &p) != nil || !p.valid() {
+		return nil, errors.New("invalid pairing")
+	}
+	return &p, nil
+}
+
+func (s configStore) loadPlain() ([]byte, error) {
 	f, err := os.Open(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -53,18 +105,17 @@ func (s configStore) Load() (*pairing, error) {
 	if err != nil {
 		return nil, errors.New("cannot decrypt pairing")
 	}
-	defer clear(plain)
-	var p pairing
-	if json.Unmarshal(plain, &p) != nil || !p.valid() {
-		return nil, errors.New("invalid pairing")
-	}
-	return &p, nil
+	return plain, nil
 }
 func (s configStore) Save(p pairing) error {
 	if !p.valid() {
 		return errors.New("invalid pairing")
 	}
-	plain, err := json.Marshal(p)
+	return s.saveValue(p)
+}
+
+func (s configStore) saveValue(value any) error {
+	plain, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}

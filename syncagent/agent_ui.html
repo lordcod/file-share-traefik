@@ -70,10 +70,18 @@ dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .action
 <p id="savedHint" class="muted" hidden></p>
  </section>
 <details class="card" id="advanced">
-<summary>Дополнительные настройки</summary>
+<summary>Системные параметры</summary>
+<div id="globalKeyOptions" hidden>
+  <label for="globalKey">Общий ключ SwimTab</label>
+  <p id="globalKeyHint" class="muted"></p>
+  <div class="row"><input id="globalKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из системных параметров панели" disabled><button id="saveGlobalKey" type="button" disabled>Сохранить ключ</button></div>
+  <button id="clearGlobalKey" type="button" hidden>Удалить ключ с компьютера</button>
+  <p class="muted">Один ключ действует для всех соревнований. Остановите синхронизацию, чтобы заменить его. Сам ключ не отображается после сохранения.</p>
+  <label class="check" id="globalResumeOption" hidden><input id="globalResume" type="checkbox"> Автоматически возобновлять синхронизацию, в том числе для нового однозначно найденного соревнования</label>
+</div>
 <label for="source">Адрес Live Info</label>
 <div class="row"><input id="source" type="url" autocomplete="off" spellcheck="false" disabled><button id="applySource" type="button" disabled>Проверить адрес</button></div>
-<label for="token">Ключ Live Info (вручную)</label>
+<label for="token">Ключ отдельной публикации (совместимость)</label>
 <input id="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из панели" disabled>
 <div id="pairingOptions" hidden>
   <p class="muted">После успешного запуска подключение сохраняется на этом компьютере. Остановка отключает автоматическое возобновление.</p>
@@ -81,9 +89,17 @@ dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .action
 </div>
 <div id="startupOptions" hidden>
   <label class="check"><input id="startup" type="checkbox"> Запускать агент при входе в Windows</label>
-  <p class="muted">Автозапуск сам по себе не включает синхронизацию. Храните приложение в постоянной папке.</p>
+  <p class="muted">Автозапуск сам по себе не включает синхронизацию.</p>
 </div>
 <p class="muted" id="configError" role="alert" hidden></p>
+<div class="meet" id="updateOptions">
+  <h2>Обновление программы</h2>
+  <p id="updateVersion" class="muted">Проверяем версию…</p>
+  <p id="updateMessage" class="muted" role="status"></p>
+  <div class="actions" id="updateActions" hidden><button id="checkUpdate" type="button">Проверить обновления</button><button id="installUpdate" type="button" class="primary" hidden>Установить обновление</button></div>
+  <label class="check" id="autoUpdateOption" hidden><input id="autoUpdate" type="checkbox"> Автоматически устанавливать обновления</label>
+  <p id="autoUpdateHint" class="muted" hidden>Обновления устанавливаются только когда Sync не передаёт данные. Подключение сохраняется.</p>
+</div>
 </details>
 <dialog id="replaceDialog" aria-labelledby="replaceTitle">
   <h2 id="replaceTitle">Заменить существующее подключение?</h2>
@@ -102,13 +118,14 @@ dialog::backdrop{background:#162e4480}dialog h2{margin-bottom:8px}dialog .action
 const csrf="__CSRF__";
 const $=id=>document.getElementById(id);
 let state=null, selected="", catalogKey="", initialized=false, busy=false, exited=false, refreshing=false, disconnected=false, actionVersion=0, resultLimit=8, replaceTarget=null, manualCatalog=false;
+let updateState=null, updateBusy=false, updateRefreshing=false, resumeInitialized=false;
 const active=s=>["starting","running","retry","stopping"].includes(s.Phase);
 const phaseText={idle:"Не запущена",detecting:"Поиск",ready:"Ожидает запуска",starting:"Подключение",running:"Синхронизируется",retry:"Повторная попытка",stopping:"Остановка",stopped:"Остановлена",failed:"Остановлена с ошибкой",blocked:"Данные не готовы",unavailable:"Источник недоступен",offline:"Статус неизвестен",exited:"Агент закрыт"};
 function showPhase(phase){$("phase").textContent=phaseText[phase]||phase;$("phase").dataset.state=phase;$("statusCard").dataset.state=phase}
 function error(message){$("error").hidden=!message;$("error").textContent=message||""}
 function controls(){
   if(!state)return;
-  const locked=active(state)||state.Phase==="detecting"||state.Connecting||busy||exited||disconnected;
+  const locked=active(state)||state.Phase==="detecting"||state.Connecting||state.GlobalKeyChecking||state.Updating||!!updateState?.Installing||updateBusy||busy||exited||disconnected;
   const pending=!!state.PendingPublication;
   $("source").disabled=locked;$("detect").disabled=locked;$("applySource").disabled=locked;
   $("detect").hidden=active(state)||state.Phase==="detecting"||exited;
@@ -122,14 +139,22 @@ function controls(){
   $("more").disabled=locked||pending;
   $("token").disabled=locked||pending;
   const savedUsable=state.SavedUsable&&selected===state.SavedPublication;
-  const credentialReady=pending?state.PendingMatches&&selected===state.PendingPublication:!!$("token").value.trim()||savedUsable;
+  const globalUsable=!!state.GlobalKeyConfigured&&state.Matches?.length===1&&state.Matches[0]===selected;
+  const credentialReady=pending?state.PendingMatches&&selected===state.PendingPublication:!!$("token").value.trim()||savedUsable||globalUsable;
+  $("globalKey").disabled=locked||pending;
+  $("saveGlobalKey").disabled=locked||pending||!$("globalKey").value.trim();
+  $("clearGlobalKey").disabled=locked||pending;
+  $("clearGlobalKey").hidden=!state.GlobalKeyConfigured;
+  $("globalKeyHint").textContent=state.GlobalKeyChecking?"Проверяем ключ…":state.GlobalKeyConfigured?"Общий ключ сохранён. Чтобы заменить, введите новый.":"Создайте общий ключ в системных параметрах панели SwimTab.";
+  $("globalResumeOption").hidden=!state.GlobalKeyConfigured;
+  $("globalResume").disabled=locked||pending;
   $("start").disabled=locked||!state.SourceVerified||!state.SourceReady||!state.Catalog?.some(e=>e.ID===selected)||!credentialReady||$("source").value.trim()!==state.Source;
-  $("startup").disabled=busy||state.Connecting||exited||disconnected;
+  $("startup").disabled=busy||state.Connecting||state.Updating||!!updateState?.Installing||exited||disconnected;
   $("forget").disabled=locked;
-  $("savedHint").hidden=pending||!state.SavedPublication;
-  $("savedHint").textContent=savedUsable?"Подключение к этой публикации уже сохранено.":"Для другой публикации откройте подключение из панели.";
+  $("savedHint").hidden=pending||(!state.SavedPublication&&!state.GlobalKeyConfigured);
+  $("savedHint").textContent=globalUsable?"Используем сохранённый общий ключ.":state.GlobalKeyConfigured?"Общий ключ сохранён. Для автоматической отправки нужно однозначное совпадение соревнования.":savedUsable?"Подключение к этой публикации уже сохранено.":"Для другой публикации откройте подключение из панели.";
   $("token").placeholder=savedUsable?"Сохранённый ключ (не показывается)":"Ключ из панели";
-  $("stop").disabled=(!active(state)&&!state.ResumeEnabled)||state.Phase==="stopping"||state.Connecting||busy||exited||disconnected;
+  $("stop").disabled=(!active(state)&&!state.ResumeEnabled)||state.Phase==="stopping"||state.Connecting||state.Updating||busy||exited||disconnected;
   $("exit").disabled=state.Connecting||busy||exited||disconnected;
   $("cancelPending").disabled=state.Connecting||busy||exited||disconnected;
   $("pending").hidden=!pending;
@@ -141,7 +166,7 @@ function controls(){
   else if(pending&&!state.Catalog?.some(e=>e.ID===state.PendingPublication))warning="Публикация не найдена в каталоге. Проверьте снова или откройте нужную публикацию в панели.";
   else if(pending&&state.PendingReplace)warning="У публикации уже есть подключение. Для замены потребуется подтверждение.";
   $("pendingWarning").hidden=!warning;$("pendingWarning").textContent=warning;
-  $("pairingHint").hidden=pending||!!savedUsable||active(state);
+  $("pairingHint").hidden=pending||!!savedUsable||!!state.GlobalKeyConfigured||active(state);
   const entry=state.Catalog?.find(e=>e.ID===selected);
   $("selectedPublication").hidden=pending||!entry;
   $("targetSummary").hidden=!pending&&!entry;
@@ -174,6 +199,8 @@ function render(next){
   state=next;
   if(!initialized||$("source").value===was?.Source){$("source").value=next.Source||"";initialized=true}
   $("pairingOptions").hidden=!next.RememberAvailable;
+  $("globalKeyOptions").hidden=!next.GlobalKeyAvailable;
+  if(!resumeInitialized||next.GlobalKeyConfigured!==was?.GlobalKeyConfigured){$("globalResume").checked=!!next.ResumeEnabled;resumeInitialized=true}
   $("startupOptions").hidden=!next.StartupAvailable;
   $("startup").checked=!!next.StartupEnabled;
   $("forget").hidden=!next.SavedPublication;
@@ -205,7 +232,7 @@ function render(next){
   $("runContext").textContent=runContext?((next.Phase==="failed"||next.Phase==="stopped")?"Последнее подключение · ":"")+runContext:"";
   let nextAction="";
   if(next.Phase==="failed"){
-    if(next.ErrorCode===401)nextAction="Создайте новый ключ в панели SwimTab, затем запустите синхронизацию.";
+    if(next.ErrorCode===401)nextAction="Проверьте ключ в системных параметрах панели SwimTab и сохраните его в настройках Sync.";
     else if(!next.SourceVerified||!next.SourceReady)nextAction="Проверьте открытое соревнование и нажмите «Проверить снова».";
     else nextAction="Проверьте источник и публикацию, устраните причину ошибки и запустите синхронизацию снова.";
   }else if(next.Phase==="stopped")nextAction=next.SourceVerified&&next.SourceReady?"Для продолжения нажмите «Запустить синхронизацию».":"Для продолжения проверьте соревнование снова.";
@@ -235,6 +262,7 @@ async function action(path,body){
     if(path==="/exit"){exited=true;showPhase("exited");$("message").textContent="Приложение завершено. Вкладку можно закрыть.";$("lifecycleHint").textContent="SwimTab Sync больше не работает в фоне. Эту вкладку можно закрыть.";$("nextAction").hidden=true;$("contact").textContent="";if(state?.LastSuccess)$("success").textContent="Последняя успешная публикация (история): "+new Date(state.LastSuccess).toLocaleString("ru-RU");return}
     if(path==="/detect")$("source").value=next.Source;
     if(path==="/start")$("token").value="";
+    if(path==="/system/key")$("globalKey").value="";
     render(next);
   }catch(e){
     let message=e.message||"Не удалось выполнить действие.";
@@ -254,13 +282,18 @@ $("search").addEventListener("input",()=>{resultLimit=8;options()});
 $("more").addEventListener("click",()=>{resultLimit+=8;options()});
 $("source").addEventListener("input",()=>{$("token").value="";controls()});
 $("token").addEventListener("input",controls);
+$("globalKey").addEventListener("input",controls);
+$("saveGlobalKey").addEventListener("click",()=>action("/system/key",{Token:$("globalKey").value.trim()}));
+$("clearGlobalKey").addEventListener("click",()=>{if(confirm("Удалить общий ключ с этого компьютера? На сервере он останется действующим."))action("/system/key",{Token:""})});
 $("startup").addEventListener("change",()=>action("/startup",{Enabled:$("startup").checked}));
 $("forget").addEventListener("click",()=>action("/forget",{}));
 $("cancelPending").addEventListener("click",()=>action("/connect/cancel",{}));
 function start(confirmReplace=false){
   if($("start").disabled)return;
   const remember=!!state.RememberAvailable;
-  action("/start",{PublicationID:selected,Token:state.PendingPublication?"":$("token").value.trim(),Remember:remember,Resume:remember,ConfirmReplace:confirmReplace});
+  const token=state.PendingPublication?"":$("token").value.trim();
+  const usingGlobal=!state.PendingPublication&&!token&&state.GlobalKeyConfigured&&state.Matches?.length===1&&state.Matches[0]===selected;
+  action("/start",{PublicationID:selected,Token:token,Remember:remember,Resume:usingGlobal?$("globalResume").checked:remember,ConfirmReplace:confirmReplace});
 }
 $("start").addEventListener("click",()=>{
   if($("start").disabled)return;
@@ -296,8 +329,40 @@ function openConnection(){
   return true;
 }
 window.addEventListener("hashchange",openConnection);
+function renderUpdates(next){
+  if(updateState?.Installing&&updateState.Version&&next.Version!==updateState.Version){location.reload();return}
+  updateState=next;
+  $("updateVersion").textContent="Версия "+(next.Version||"—")+(next.AvailableVersion?" · доступна "+next.AvailableVersion:"");
+  $("updateMessage").textContent=next.Message||"";
+  $("updateActions").hidden=!next.Installed;
+  $("checkUpdate").disabled=updateBusy||next.Checking||next.Installing;
+  $("installUpdate").hidden=!next.AvailableVersion;
+  $("installUpdate").disabled=updateBusy||!next.CanInstall;
+  $("autoUpdateOption").hidden=!next.Installed;
+  $("autoUpdateHint").hidden=!next.Installed;
+  if(!updateBusy)$("autoUpdate").checked=!!next.AutoEnabled;
+  $("autoUpdate").disabled=updateBusy||next.Installing;
+  controls();
+}
+async function refreshUpdates(){
+  if(updateRefreshing||updateBusy||exited)return;
+  updateRefreshing=true;
+  try{const r=await fetch("/updates/status",{cache:"no-store"});if(r.ok)renderUpdates(await r.json())}catch{}
+  finally{updateRefreshing=false}
+}
+async function updateAction(path,body){
+  if(updateBusy||exited||disconnected)return;
+  updateBusy=true;if(updateState)renderUpdates(updateState);
+  try{renderUpdates(await request(path,body))}catch(e){error(e.message||"Не удалось обновить программу.")}
+  finally{updateBusy=false;if(updateState)renderUpdates(updateState);await refreshUpdates()}
+}
+$("checkUpdate").addEventListener("click",()=>updateAction("/updates/check",{}));
+$("installUpdate").addEventListener("click",()=>{if(confirm("Установить новую версию SwimTab Sync? Программа перезапустится, сохранённое подключение останется."))updateAction("/updates/install",{Confirmed:true})});
+$("autoUpdate").addEventListener("change",()=>updateAction("/updates/auto",{Enabled:$("autoUpdate").checked}));
 if(!openConnection())refresh();
+refreshUpdates();
 setInterval(refresh,1500);
+setInterval(refreshUpdates,3000);
 </script>
 </body>
 </html>

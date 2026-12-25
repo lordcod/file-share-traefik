@@ -121,7 +121,7 @@ func (a *agent) previewConnection(ctx context.Context, ticket string) error {
 		return &connectError{status: 410}
 	}
 	a.mu.Lock()
-	if a.state.Connecting {
+	if a.updating || a.state.GlobalKeyChecking || a.state.Connecting {
 		a.mu.Unlock()
 		return errors.New("Проверка подключения уже выполняется.")
 	}
@@ -181,13 +181,20 @@ func (a *agent) cancelConnection() error {
 // A local, explicit Start is the only operation allowed to exchange the grant
 // for a key. Detection, preview, launch and catalog selection cannot do so.
 func (a *agent) startFromUI(ctx context.Context, publicationID, token string, confirmReplace bool) error {
+	return a.startFromUIWithResume(ctx, publicationID, token, confirmReplace, false)
+}
+
+func (a *agent) startFromUIWithResume(ctx context.Context, publicationID, token string, confirmReplace, resumeGlobal bool) error {
 	a.mu.Lock()
 	remember := a.deps.store != nil
 	if a.pendingTicket == "" {
 		defer a.mu.Unlock()
+		if a.global != nil && (strings.TrimSpace(token) == "" || strings.TrimSpace(token) == a.global.Token) {
+			return a.startLocked(publicationID, "", remember, resumeGlobal && remember)
+		}
 		return a.startLocked(publicationID, strings.TrimSpace(token), remember, remember)
 	}
-	if a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
+	if a.updating || a.state.GlobalKeyChecking || a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
 		a.mu.Unlock()
 		return errors.New("Сначала завершите текущую проверку или остановите синхронизацию.")
 	}

@@ -1,6 +1,6 @@
 # SwimTab Sync installer (Windows, per-user)
 
-The source of the Windows installer is [`SwimTab-Sync.iss`](SwimTab-Sync.iss). **Version 0.2.5** is the default parameter; the fixed `AppId` is `{B9BEB9A6-3344-4B5E-9E2B-9B9A7F2D64C1}`. Keep the AppId unchanged across future versions or Windows will create a second Installed Apps entry.
+The source of the Windows installer is [`SwimTab-Sync.iss`](SwimTab-Sync.iss). **Version 0.2.6** is the default parameter (for automatic updates from 0.2.5); the fixed `AppId` is `{B9BEB9A6-3344-4B5E-9E2B-9B9A7F2D64C1}`. Keep the AppId unchanged across future versions or Windows will create a second Installed Apps entry.
 
 ## Build — isolated Windows CI, not a production workstation
 
@@ -8,13 +8,13 @@ Install Inno Setup 6 on a disposable Windows runner. Build the Windows x64 Go bi
 
 ```powershell
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' `
-  '/DAppVersion=0.2.5' `
+  '/DAppVersion=0.2.6' `
   '/DSourceExe=C:\build\syncagent\SwimTab-Sync.exe' `
   '/DOutputDir=C:\artifacts' `
   'syncagent\installer\SwimTab-Sync.iss'
 ```
 
-Or run `syncagent/installer/build.ps1 -Version 0.2.5 -SourceExe C:\build\syncagent\SwimTab-Sync.exe -OutputDir C:\artifacts`. The output is **`SwimTab-Sync-Setup.exe`**, a stable filename. Compilation does not install, write the registry, close applications, create autostart, or change any competition. The local development machine did not have ISCC.exe; validation must include an actual compilation in CI before distribution.
+Or run `syncagent/installer/build.ps1 -Version 0.2.6 -SourceExe C:\build\syncagent\SwimTab-Sync.exe -OutputDir C:\artifacts`. The output is **`SwimTab-Sync-Setup.exe`**, a stable filename. Compilation does not install, write the registry, close applications, create autostart, or change any competition. The embedded Go `agentVersion` must match Inno `AppVersion`. The local development machine did not have ISCC.exe; validation must include an actual compilation in CI before distribution.
 
 Run the source-only checks with `python syncagent/installer/test_installer.py`; they do not execute installer code or access the registry. The source-only tests do **not** substitute for ISCC compilation and clean-VM installation/uninstallation tests.
 
@@ -25,6 +25,8 @@ The installer uses `PrivilegesRequired=lowest`, no UAC elevation, and only the c
 The first interactive install has the **Start with Windows** task selected. Existing settings take precedence: an HKCU Run value named `SwimTabLiveInfo` pointing to an existing portable or installed SwimTab Sync command (`"...\SwimTab-Sync.exe" --no-open`) stays enabled and is migrated to the installed EXE; an existing portable DPAPI pairing without that Run value (or a previous Inno install without Run) stays disabled. User can change the checkbox explicitly. Unexpected values at that registry name are never overwritten or deleted. `desktopicon` is optional and unchecked.
 
 **Silent installs do not launch the app** and do not enable new autostart by default. They preserve an already-enabled authorized Run entry. To opt in explicitly to startup during silent install, pass `/TASKS=autostart`; to opt out use `/TASKS=desktopicon` or `/TASKS=`. The Finish-page **Open SwimTab Sync** checkbox is unchecked and suppressed for `/SILENT` and `/VERYSILENT`.
+
+For **in-app updates only**, an already confirmed and verified updater may pass `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLOWSTOPAGENT /RESTARTAGENT` while the agent is idle. After successful file replacement, `/RESTARTAGENT` launches the installed executable once with `--no-open` (no browser or new autostart grant). Ordinary silent/interactive installations without `/RESTARTAGENT` never perform this automatic restart.
 
 On install or upgrade, the bundled helper is extracted to Inno's temporary directory and invoked as `--installer-check` **before replacing the existing EXE**. Helper exit code **0** means the port is free; **2** means a verified SwimTab agent is running; **1 or unexpected** means blocked/unknown and aborts setup. For an active agent, the interactive installer first requests consent; only then calls `--installer-stop` and confirms `--installer-check` returns 0. No forced process termination, no Restart Manager kill, no window-close broadcast, no token logging. A running-agent silent install aborts without an explicit `/ALLOWSTOPAGENT` opt-in. The same guard and consent apply before uninstall, using the installed EXE.
 

@@ -97,7 +97,7 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - name: Build Windows executable
-        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '-s -w -H windowsgui' -o SwimTab-Sync.exe .
+        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '-s -w -H windowsgui -X main.agentVersion=0.2.6' -o SwimTab-Sync.exe .
       - uses: actions/upload-artifact@v4
         with:
           name: SwimTab-Sync-windows-amd64
@@ -108,7 +108,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     env:
-      INSTALLER_VERSION: '0.2.5'
+      INSTALLER_VERSION: '0.2.6'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -213,12 +213,12 @@ jobs:
 
           # Compile an older-version package from the same script and executable
           # to exercise Inno's upgrade path without fetching a prior release.
-          & $env:INNO_COMPILER '/DAppVersion=0.2.4' "/DSourceExe=$source" "/DOutputDir=$oldOutput" $script
+          & $env:INNO_COMPILER '/DAppVersion=0.2.5' "/DSourceExe=$source" "/DOutputDir=$oldOutput" $script
           if ($LASTEXITCODE -ne 0) { throw 'Previous-version test installer compilation failed' }
           $oldSetup = Join-Path $oldOutput 'SwimTab-Sync-Setup.exe'
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
           Invoke-Silent $oldSetup ($silent + @('/TASKS=autostart,desktopicon'))
-          Assert-Installed '0.2.4' $true
+          Assert-Installed '0.2.5' $true
           Assert-Shortcut $desktopShortcut
           New-Item -ItemType Directory -Path $pairingDir -Force | Out-Null
           [IO.File]::WriteAllText($pairing, 'ci-pairing-marker-not-a-credential')
@@ -244,6 +244,41 @@ jobs:
             throw 'Uninstall left a shortcut'
           }
           if ((Get-FileHash -LiteralPath $pairing).Hash -ne $markerHash) { throw 'Uninstall changed pairing data' }
+          # Exercise updater's actual graceful stop/relaunch in this isolated
+          # runner only. The deliberately invalid pairing marker cannot send
+          # data, and no local Live Info server is present.
+          if (Get-NetTCPConnection -LocalPort 3001,18765 -State Listen -ErrorAction SilentlyContinue) { throw 'Unexpected local service on test runner' }
+          if (Test-Path (Join-Path $pairingDir 'global-key.bin')) { throw 'Unexpected global key on runner' }
+          Invoke-Silent $oldSetup ($silent + @('/TASKS='))
+          $oldAgent = Start-Process -FilePath $exe -ArgumentList '--no-open' -PassThru
+          function Wait-Agent([int]$differentPid) {
+            for ($attempt=0; $attempt -lt 60; $attempt++) {
+              try {
+                $health=Invoke-RestMethod 'http://127.0.0.1:18765/health' -TimeoutSec 2
+                $listener=Get-NetTCPConnection -LocalPort 18765 -State Listen -ErrorAction Stop | Select-Object -First 1
+                if ($health.agent -eq 'swimtab-live-info-v1' -and $listener.OwningProcess -ne $differentPid) { return $listener.OwningProcess }
+              } catch {}
+              Start-Sleep -Milliseconds 500
+            }
+            throw 'Agent did not start or restart'
+          }
+          $oldPid=Wait-Agent 0
+          if ($oldPid -ne $oldAgent.Id) { throw 'Unexpected initial agent process' }
+          $log=Join-Path $env:RUNNER_TEMP 'swimtab-updater-restart.log'
+          $upgrader=Start-Process -FilePath $setup -ArgumentList ($silent + @('/ALLOWSTOPAGENT','/RESTARTAGENT',('/LOG="'+$log+'"'))) -PassThru
+          if (!$upgrader.WaitForExit(90000) -or $upgrader.ExitCode -ne 0) {
+            if (Test-Path $log) { Get-Content $log -Tail 100 | Write-Host }
+            throw 'Graceful updater installation failed'
+          }
+          $newPid=Wait-Agent $oldPid
+          if ((Get-Process -Id $newPid).Path -ne $exe) { throw 'Updater relaunched unexpected executable' }
+          $updateState=Invoke-RestMethod 'http://127.0.0.1:18765/updates/status' -TimeoutSec 5
+          if (!$updateState.Installed -or $updateState.Version -ne $env:INSTALLER_VERSION) { throw 'Installed updater version mismatch' }
+          Assert-Installed $env:INSTALLER_VERSION $false
+          if ((Get-FileHash -LiteralPath $pairing).Hash -ne $markerHash) { throw 'Updater changed pairing data' }
+          $uninstaller=Get-ChildItem -LiteralPath $installDir -Filter 'unins*.exe' | Select-Object -First 1
+          Invoke-Silent $uninstaller.FullName @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/ALLOWSTOPAGENT')
+          if (Test-Path -LiteralPath $exe) { throw 'Executable remained after updater uninstall' }
       - uses: actions/upload-artifact@v4
         with:
           name: SwimTab-Sync-Setup-windows-amd64

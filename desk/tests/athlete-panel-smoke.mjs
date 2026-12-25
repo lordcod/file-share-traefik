@@ -14,6 +14,7 @@ const publication = {
   url: '/2026/GNP/01/index.html', sessionDates: ['2026-12-25'], sourceUpdatedAtLocal: null,
 }
 let checks = 0, publications = 0
+let source = null, connected = false
 const summary = () => ({
   name: checks === 4 ? 'Другие соревнования' : publication.title, city: 'Казань',
   dates: '25.12.2026', athletes: 2, races: checks, events: 2,
@@ -32,7 +33,7 @@ try {
     if (path === '/api/auth/me') response = { user: { id: 'test', username: 'test', role: 'admin' }, csrf_token: 'test-csrf' }
     else if (path === '/api/publications') response = { competitions: [publication] }
     else if (path === '/api/files') response = { files: [{ name: 'index.html', path: publication.url }] }
-    else if (path === '/api/athletes/status') response = { published: publications > 0, url: publication.url.replace('index.html', 'athletes.html'), source: publications ? 'lenex' : null, updated_at: publications ? '2026-12-25T10:00:00Z' : null, live_connected: false }
+    else if (path === '/api/athletes/status') response = { published: publications > 0, url: publication.url.replace('index.html', 'athletes.html'), source, updated_at: publications ? '2026-12-25T10:00:00Z' : null, live_connected: connected }
     else if (path === '/api/athletes/check') {
       const body = request.postDataJSON()
       assert.equal(body.publication_id, publication.id)
@@ -43,6 +44,7 @@ try {
       const body = request.postDataJSON()
       assert.deepEqual(body, { publication_id: publication.id, review_id: 'review-' + checks })
       publications++
+      source = 'lenex'
       response = { published: true, summary: summary(), url: publication.url.replace('index.html', 'athletes.html') }
     } else throw new Error('Unexpected API request: ' + path)
     await route.fulfill({ json: response })
@@ -60,10 +62,19 @@ try {
   await page.getByText('Текущий источник:').waitFor()
   assert.equal(publications, 1)
   assert.equal(await page.getByRole('link', { name: 'Открыть', exact: true }).count(), 1)
+  // A configured event key must not prevent a manual or watched LENEX update.
+  connected = true
+  await page.getByRole('button', { name: 'Обновить состояние' }).click()
   await page.getByText('Автообновление файла (по желанию)', { exact: true }).click()
   await page.getByRole('button', { name: 'Выбрать файл для автообновления' }).click()
   await page.getByText('25.12.2026 · Казань').waitFor()
-  await page.getByRole('button', { name: 'Обновить страницу', exact: true }).click()
+  await Promise.all([
+    page.waitForEvent('dialog').then(dialog => {
+      assert.match(dialog.message(), /Ключ подключения сохранится/)
+      return dialog.accept()
+    }),
+    page.getByRole('button', { name: 'Обновить страницу', exact: true }).click(),
+  ])
   await page.getByRole('button', { name: 'Включить автообновление' }).click()
   assert.equal(checks, 2)
   assert.equal(publications, 2)
@@ -76,6 +87,14 @@ try {
   await page.clock.runFor(21000)
   await page.getByText('Страница автоматически обновлена. Продолжаем следить за файлом.').waitFor()
   assert.equal(publications, 3)
+  assert.equal(connected, true, 'LENEX must preserve the connection')
+  // Only a real change of published source stops the watcher automatically.
+  source = 'live-info'
+  await page.clock.runFor(16000)
+  await page.getByText('Автообновление остановлено: источник публикации изменился.').waitFor()
+  source = 'lenex'
+  await page.getByRole('button', { name: 'Обновить состояние' }).click()
+  await page.getByRole('button', { name: 'Включить автообновление' }).click()
   await page.evaluate(() => { window.testExport = new File(['version 4'], 'test.lef', { lastModified: 4 }) })
   await page.clock.runFor(21000)
   await page.getByText(/Автообновление остановлено: Название соревнования/).waitFor()
@@ -83,7 +102,7 @@ try {
   assert.equal(publications, 3, 'Changed competition must never be published')
   assert.ok(await page.locator('.athlete-maker').evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Narrow panel must not overflow')
   assert.deepEqual(issues, [])
-  console.log('Panel: first manual upload, reviewed publication, update from watched file, cancelled source switch, changed/unchanged export, wrong competition rejected, narrow layout')
+  console.log('Panel: LENEX preserves connection, watched file updates with configured key, actual Live Info source stops watcher, changed competition rejected, narrow layout')
 } finally {
   await browser.close()
 }

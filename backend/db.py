@@ -69,6 +69,24 @@ CREATE TABLE IF NOT EXISTS athlete_live_tokens (
     created_at TEXT NOT NULL,
     last_seen_at TEXT
 );
+-- The manually managed system credential is separate from all legacy,
+-- per-publication Live Info tokens. The plaintext is never stored.
+CREATE TABLE IF NOT EXISTS athlete_live_system_key (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+-- Stable identity is pinned independently for each catalog publication.
+-- Replacing the system key never silently changes existing meet bindings.
+CREATE TABLE IF NOT EXISTS athlete_live_system_bindings (
+    publication_id TEXT PRIMARY KEY,
+    identity_hash TEXT NOT NULL,
+    expected_name TEXT NOT NULL DEFAULT '',
+    identity_number TEXT NOT NULL DEFAULT '',
+    identity_dates TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT
+);
 CREATE TABLE IF NOT EXISTS athlete_live_connect_tickets (
     publication_id TEXT PRIMARY KEY,
     ticket_hash TEXT NOT NULL UNIQUE,
@@ -104,6 +122,10 @@ def init_db(path):
                 conn.execute("ALTER TABLE athlete_live_tokens ADD COLUMN identity_number TEXT NOT NULL DEFAULT ''")
             if 'identity_dates' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
                 conn.execute("ALTER TABLE athlete_live_tokens ADD COLUMN identity_dates TEXT NOT NULL DEFAULT '[]'")
+            if 'expected_name' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_system_bindings)')}:
+                # Only older experimental shared-binding databases lack the
+                # title; empty is intentionally untrusted until a full sync.
+                conn.execute("ALTER TABLE athlete_live_system_bindings ADD COLUMN expected_name TEXT NOT NULL DEFAULT ''")
             # Existing local installations may already have the first ticket
             # table. An unpreviewed ticket must never become claimable during
             # the upgrade; previewed_at is deliberately NULL by default.

@@ -31,6 +31,8 @@ type agentDeps struct {
 	heartbeat            func(context.Context, string, string) (sendReceipt, error)
 	heartbeatInterval    time.Duration
 	store                pairingStore
+	globalStore          globalKeyStore
+	checkGlobalKey       func(context.Context, string) error
 	startup              func(bool) error
 	startupOn            bool
 	interval, maxBackoff time.Duration
@@ -49,35 +51,39 @@ type publicEntry struct {
 	SessionDates []string
 }
 type publicState struct {
-	Source             string
-	Meet               *publicMeet
-	Catalog            []publicEntry
-	Matches            []string
-	Selected           string
-	Phase              string
-	Message            string
-	ErrorCode          int
-	RunMeet            string
-	RunPublication     string
-	SourceVerified     bool
-	SourceReady        bool
-	LastContact        string
-	LastSuccess        string
-	Revision           string
-	Sent               int
-	Panel              string
-	RememberAvailable  bool
-	SavedPublication   string
-	SavedUsable        bool
-	ResumeEnabled      bool
-	StartupAvailable   bool
-	StartupEnabled     bool
-	ConfigError        string
-	PendingPublication string
-	PendingName        string
-	PendingReplace     bool
-	PendingMatches     bool
-	Connecting         bool
+	Source              string
+	Meet                *publicMeet
+	Catalog             []publicEntry
+	Matches             []string
+	Selected            string
+	Phase               string
+	Message             string
+	ErrorCode           int
+	RunMeet             string
+	RunPublication      string
+	SourceVerified      bool
+	SourceReady         bool
+	LastContact         string
+	LastSuccess         string
+	Revision            string
+	Sent                int
+	Panel               string
+	RememberAvailable   bool
+	SavedPublication    string
+	SavedUsable         bool
+	ResumeEnabled       bool
+	StartupAvailable    bool
+	StartupEnabled      bool
+	ConfigError         string
+	PendingPublication  string
+	PendingName         string
+	PendingReplace      bool
+	PendingMatches      bool
+	Connecting          bool
+	GlobalKeyConfigured bool
+	GlobalKeyAvailable  bool
+	GlobalKeyChecking   bool
+	Updating            bool
 }
 
 type agent struct {
@@ -89,6 +95,9 @@ type agent struct {
 	identity         MeetIdentity
 	cancel           context.CancelFunc
 	saved            *pairing
+	global           *globalCredential
+	runGlobal        bool
+	updating         bool
 	pendingTicket    string
 	pendingConnected bool
 	pendingReusable  bool
@@ -110,6 +119,16 @@ func newAgent(source string, deps agentDeps, exit func()) (*agent, error) {
 	}
 	a := &agent{deps: deps, csrf: hex.EncodeToString(secret[:]), exit: exit,
 		state: publicState{Source: source, Phase: "idle", Message: "Обнаружьте соревнование в Live Info.", Panel: panelURL, RememberAvailable: deps.store != nil, StartupAvailable: deps.startup != nil, StartupEnabled: deps.startupOn}}
+	a.state.GlobalKeyAvailable = deps.globalStore != nil && deps.checkGlobalKey != nil
+	if deps.globalStore != nil {
+		g, err := deps.globalStore.Load()
+		if err != nil {
+			a.state.ConfigError = "Не удалось прочитать общий ключ. Проверьте системные параметры."
+		} else if g != nil && g.valid() {
+			a.global = g
+			a.state.GlobalKeyConfigured = true
+		}
+	}
 	if deps.store != nil {
 		p, err := deps.store.Load()
 		if err != nil {
@@ -129,9 +148,87 @@ func (a *agent) updateSavedLocked() {
 	a.state.ResumeEnabled = false
 	if a.saved != nil {
 		a.state.SavedPublication = a.saved.PublicationID
-		a.state.ResumeEnabled = a.saved.Resume
-		a.state.SavedUsable = a.saved.valid() && a.saved.Source == a.state.Source && identityEqual(a.saved.Identity, a.identity)
+		credentialOK := a.saved.GlobalID == "" || (a.global != nil && a.global.ID == a.saved.GlobalID)
+		a.state.ResumeEnabled = a.saved.Resume && credentialOK
+		a.state.SavedUsable = credentialOK && a.saved.valid() && a.saved.Source == a.state.Source && identityEqual(a.saved.Identity, a.identity)
 	}
+}
+
+var globalIDPattern = regexp.MustCompile("^[a-f0-9]{64}$")
+
+// Changing system credentials never starts publication or modifies a legacy
+// pairing. A new random credential ID invalidates old global resume consent.
+func (a *agent) setGlobalKey(ctx context.Context, token string) error {
+	token = strings.TrimSpace(token)
+	a.mu.Lock()
+	if a.updating || a.activeLocked() || a.state.Connecting || a.state.Phase == "detecting" || a.state.GlobalKeyChecking {
+		a.mu.Unlock()
+		return errors.New("Сначала завершите текущее действие или остановите синхронизацию.")
+	}
+	if !a.state.GlobalKeyAvailable {
+		a.mu.Unlock()
+		return errors.New("Сохранение общего ключа недоступно.")
+	}
+	if token == "" {
+		defer a.mu.Unlock()
+		if err := a.deps.globalStore.Clear(); err != nil {
+			return errors.New("Не удалось удалить общий ключ.")
+		}
+		a.global = nil
+		a.state.GlobalKeyConfigured = false
+		a.updateSavedLocked()
+		return nil
+	}
+	if !tokenPattern.MatchString(token) {
+		a.mu.Unlock()
+		return errors.New("Введите общий ключ SwimTab (43 символа).")
+	}
+	a.state.GlobalKeyChecking = true
+	a.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	err := a.deps.checkGlobalKey(ctx, token)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.state.GlobalKeyChecking = false
+	if err != nil || ctx.Err() != nil {
+		return errors.New("Не удалось подтвердить общий ключ. Прежний ключ не изменён.")
+	}
+	if a.global != nil && a.global.Token == token {
+		return nil
+	}
+	var id [32]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return errors.New("Не удалось подготовить сохранение общего ключа.")
+	}
+	g := globalCredential{Token: token, ID: hex.EncodeToString(id[:])}
+	if err := a.deps.globalStore.Save(g); err != nil {
+		return errors.New("Не удалось сохранить общий ключ. Прежний ключ не изменён.")
+	}
+	a.global = &g
+	a.state.GlobalKeyConfigured = true
+	a.updateSavedLocked()
+	return nil
+}
+
+func (a *agent) uniqueGlobalTargetLocked(publicationID string) bool {
+	return publicationID != "" && a.globalTargetLocked() == publicationID
+}
+
+func (a *agent) globalTargetLocked() string {
+	target := ""
+	matches := 0
+	for _, entry := range a.state.Catalog {
+		if normalizeText(entry.Title) == normalizeText(a.identity.Name) &&
+			datesOverlap(entry.SessionDates, a.identity.Dates) {
+			matches++
+			target = entry.ID
+		}
+	}
+	if matches != 1 {
+		return ""
+	}
+	return target
 }
 
 // Invalidate automatic resume before changing a binding, or explicitly stopping.
@@ -170,7 +267,7 @@ func (a *agent) rememberLocked(p pairing) error {
 func (a *agent) forget() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
+	if a.updating || a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting || a.state.GlobalKeyChecking {
 		return errors.New("Сначала остановите синхронизацию.")
 	}
 	if a.deps.store == nil {
@@ -188,6 +285,9 @@ func (a *agent) forget() error {
 func (a *agent) loginStartup(enabled bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.updating {
+		return errors.New("Выполняется обновление SwimTab Sync.")
+	}
 	if a.deps.startup == nil {
 		return errors.New("Автозапуск недоступен.")
 	}
@@ -201,7 +301,9 @@ func (a *agent) loginStartup(enabled bool) error {
 func (a *agent) snapshot() publicState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.state // slices are replaced, never mutated in place
+	state := a.state
+	state.Updating = a.updating
+	return state // slices are replaced, never mutated in place
 }
 
 func (a *agent) activeLocked() bool {
@@ -213,7 +315,7 @@ func (a *agent) detect(ctx context.Context, source string) error {
 		return err
 	}
 	a.mu.Lock()
-	if a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
+	if a.updating || a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting || a.state.GlobalKeyChecking {
 		a.mu.Unlock()
 		return errors.New("Сначала остановите синхронизацию.")
 	}
@@ -332,7 +434,7 @@ func (a *agent) startWithOptions(publicationID, token string, remember, resume b
 }
 
 func (a *agent) startLocked(publicationID, token string, remember, resume bool) error {
-	if a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting {
+	if a.updating || a.activeLocked() || a.state.Phase == "detecting" || a.state.Connecting || a.state.GlobalKeyChecking {
 		return errors.New("Синхронизация уже запущена или выполняется обнаружение.")
 	}
 	if a.identity.Name == "" || len(a.state.Catalog) == 0 || !a.state.SourceVerified {
@@ -353,7 +455,14 @@ func (a *agent) startLocked(publicationID, token string, remember, resume bool) 
 	if !found {
 		return errors.New("Выберите публикацию из каталога.")
 	}
-	if token == "" && a.saved != nil && a.state.SavedUsable && a.saved.PublicationID == publicationID {
+	globalID := ""
+	if a.global != nil && (token == "" || token == a.global.Token) {
+		if !a.uniqueGlobalTargetLocked(publicationID) {
+			return errors.New("Для общего ключа нужно единственное совпадение названия и дат в каталоге. Уточните публикацию или используйте индивидуальный ключ.")
+		}
+		token = a.global.Token
+		globalID = a.global.ID
+	} else if token == "" && a.saved != nil && a.saved.GlobalID == "" && a.state.SavedUsable && a.saved.PublicationID == publicationID {
 		token = a.saved.Token
 	}
 	if !tokenPattern.MatchString(token) {
@@ -362,7 +471,11 @@ func (a *agent) startLocked(publicationID, token string, remember, resume bool) 
 	if resume && !remember {
 		return errors.New("Для автовозобновления необходимо сохранить подключение.")
 	}
-	if remember && (a.deps.store == nil || !(pairing{Source: a.state.Source, PublicationID: publicationID, Identity: a.identity, Token: token}).valid()) {
+	p := pairing{Source: a.state.Source, PublicationID: publicationID, Identity: a.identity, Token: token, GlobalID: globalID, Resume: resume}
+	if globalID != "" {
+		p.Token = ""
+	}
+	if remember && (a.deps.store == nil || !p.valid()) {
 		return errors.New("Не удалось подтвердить стабильную привязку для сохранения.")
 	}
 	if err := a.disarmLocked(); err != nil {
@@ -393,9 +506,10 @@ func (a *agent) startLocked(publicationID, token string, remember, resume bool) 
 	a.state.Message = "Получаем первый снимок Live Info..."
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
+	a.runGlobal = globalID != ""
 	var pending *pairing
 	if remember {
-		pending = &pairing{Source: a.state.Source, PublicationID: publicationID, Identity: a.identity, Token: token, Resume: resume}
+		pending = &p
 	}
 	go a.syncLoop(ctx, a.state.Source, a.identity, publicationID, token, pending, false)
 	return nil
@@ -408,6 +522,9 @@ func (a *agent) stop() {
 func (a *agent) stopExplicit() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.updating {
+		return errors.New("Выполняется обновление SwimTab Sync.")
+	}
 	if a.state.Connecting {
 		return errors.New("Подождите завершения проверки подключения.")
 	}
@@ -437,10 +554,19 @@ func (a *agent) cancelLocked() {
 func (a *agent) resumeSaved() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.activeLocked() || a.state.Connecting || a.pendingTicket != "" || a.state.Phase == "detecting" || a.saved == nil || !a.saved.Resume || !a.saved.valid() {
+	if a.updating || a.activeLocked() || a.state.Connecting || a.state.GlobalKeyChecking || a.pendingTicket != "" || a.state.Phase == "detecting" || a.saved == nil || !a.saved.Resume || !a.saved.valid() {
 		return
 	}
 	p := *a.saved
+	token := p.Token
+	if p.GlobalID != "" {
+		// Startup must first discover the real catalog; never resume a global
+		// credential from an old publication ID without a unique fresh match.
+		if a.global == nil || a.global.ID != p.GlobalID || !watchCanResumeLocked(a) {
+			return
+		}
+		token = a.global.Token
+	}
 	a.state.Source = p.Source
 	a.state.Selected = p.PublicationID
 	a.state.RunMeet = p.Identity.Name
@@ -454,7 +580,8 @@ func (a *agent) resumeSaved() {
 	a.state.Message = "Проверяем сохранённое соревнование перед возобновлением."
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
-	go a.syncLoop(ctx, p.Source, p.Identity, p.PublicationID, p.Token, nil, true)
+	a.runGlobal = p.GlobalID != ""
+	go a.syncLoop(ctx, p.Source, p.Identity, p.PublicationID, token, nil, true)
 }
 
 func (a *agent) setProgress(phase, message string) {
@@ -647,7 +774,7 @@ func (a *agent) bindingFailed(failure *sendError) {
 		return
 	}
 	_ = a.disarmLocked()
-	if failure.code == 401 && a.saved != nil && a.saved.PublicationID == a.state.Selected {
+	if failure.code == 401 && !a.runGlobal && a.saved != nil && a.saved.GlobalID == "" && a.saved.PublicationID == a.state.Selected {
 		if err := a.deps.store.Clear(); err != nil {
 			a.saved.Token = ""
 			a.state.ConfigError = "Не удалось удалить недействительный ключ с диска."
@@ -744,7 +871,16 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Remember, Resume, ConfirmReplace bool
 		}
 		if err = decodeBody(w, r, &body); err == nil {
-			err = a.startFromUI(r.Context(), body.PublicationID, body.Token, body.ConfirmReplace)
+			err = a.startFromUIWithResume(r.Context(), body.PublicationID, body.Token, body.ConfirmReplace, body.Resume)
+		}
+	case "/system/key":
+		var body struct{ Token *string }
+		if err = decodeBody(w, r, &body); err == nil {
+			if body.Token == nil {
+				err = errors.New("Укажите общий ключ или пустую строку для удаления.")
+			} else {
+				err = a.setGlobalKey(r.Context(), *body.Token)
+			}
 		}
 	case "/connect/preview":
 		var body struct{ Ticket string }
@@ -766,7 +902,7 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = a.loginStartup(body.Enabled)
 		}
 	case "/exit":
-		if a.snapshot().Connecting {
+		if state := a.snapshot(); state.Connecting || state.GlobalKeyChecking {
 			jsonResponse(w, 400, map[string]string{"error": "Сначала завершите проверку подключения."})
 			return
 		}

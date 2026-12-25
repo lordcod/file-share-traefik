@@ -52,6 +52,14 @@ func platformStore() (pairingStore, error) {
 	return configStore{path: filepath.Join(root, "SwimTab", "LiveInfo", "pairing.bin"), protect: func(b []byte) ([]byte, error) { return dpapi(b, true) }, unprotect: func(b []byte) ([]byte, error) { return dpapi(b, false) }}, nil
 }
 
+func platformGlobalStore() (globalKeyStore, error) {
+	root := os.Getenv("LOCALAPPDATA")
+	if root == "" || !filepath.IsAbs(root) {
+		return nil, errors.New("LocalAppData unavailable")
+	}
+	return globalConfigStore{configStore{path: filepath.Join(root, "SwimTab", "LiveInfo", "global-key.bin"), protect: func(b []byte) ([]byte, error) { return dpapi(b, true) }, unprotect: func(b []byte) ([]byte, error) { return dpapi(b, false) }}}, nil
+}
+
 const startupName = "SwimTabLiveInfo"
 
 func openRunKey(access uint32) (syscall.Handle, error) {

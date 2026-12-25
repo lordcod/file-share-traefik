@@ -34,7 +34,7 @@ class InstallerSafetyTests(unittest.TestCase):
             "UsePreviousTasks=no",
         ):
             self.assertIn(directive, setup)
-        self.assertIn('#define AppVersion "0.2.5"', SCRIPT)
+        self.assertIn('#define AppVersion "0.2.6"', SCRIPT)
         self.assertIn('#ifndef SourceExe', SCRIPT)
         self.assertIn('#ifndef OutputDir', SCRIPT)
         self.assertIn('MessagesFile: "compiler:Languages\\Russian.isl"', section("Languages"))
@@ -76,6 +76,9 @@ class InstallerSafetyTests(unittest.TestCase):
         self.assertIn("if not AskToStopRunningAgent(False) then", code)
         self.assertIn("(AgentStatus = 2) and (not AskToStopRunningAgent(True))", code)
         self.assertIn("/ALLOWSTOPAGENT", code)
+        self.assertIn("/RESTARTAGENT", code)
+        self.assertIn("WizardSilent() and HasExplicitRestartAgent()", code)
+        self.assertIn("Exec(InstallExePath(), '--no-open'", code)
         self.assertIn("UninstallSilent()", code)
         self.assertIn("WizardSilent()", code)
         self.assertNotIn("CreateOleObject", code)

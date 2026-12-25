@@ -24,8 +24,10 @@ const baseline = {
   LastSuccess: '2026-12-25T20:28:26+03:00', LastContact: '2026-12-25T20:28:26+03:00',
   Revision: 'abc', Sent: 3, SavedPublication: '', RememberAvailable: true,
   StartupAvailable: true, ResumeEnabled: false, StartupEnabled: false, ConfigError: '',
+  GlobalKeyAvailable: true, GlobalKeyConfigured: false, GlobalKeyChecking: false,
 }
 let state = { ...baseline }
+let updates = { Version: '0.2.6', AvailableVersion: '0.2.7', Installed: true, AutoEnabled: false, Checking: false, Installing: false, CanInstall: true, Message: 'Доступно обновление SwimTab Sync.' }
 let offline = false
 let exitRequests = 0
 let stopRequests = 0
@@ -45,11 +47,29 @@ const server = createServer(async (req, res) => {
     res.end(offline ? '{}' : JSON.stringify(state))
     return
   }
+  if (req.url === '/updates/status' && req.method === 'GET') {
+    res.writeHead(200, headers)
+    res.end(JSON.stringify(updates))
+    return
+  }
   if (req.method === 'POST') {
     let raw = ''
     for await (const chunk of req) raw += chunk
     const body = JSON.parse(raw)
     posts.push({ path: req.url, body, csrf: req.headers['x-csrf-token'] })
+    if (req.url === '/system/key') {
+      state = { ...state, GlobalKeyConfigured: !!body.Token }
+      res.writeHead(200, headers)
+      res.end(JSON.stringify(state))
+      return
+    }
+    if (req.url === '/updates/auto' || req.url === '/updates/check' || req.url === '/updates/install') {
+      if (req.url === '/updates/auto') updates = { ...updates, AutoEnabled: body.Enabled }
+      if (req.url === '/updates/install') updates = { ...updates, Installing: true, CanInstall: false }
+      res.writeHead(200, headers)
+      res.end(JSON.stringify(updates))
+      return
+    }
     if (req.url === '/connect/preview') {
       if (['starting', 'running', 'retry', 'stopping'].includes(state.Phase)) {
         res.writeHead(400, headers)
@@ -118,6 +138,7 @@ try {
     ['mobile', { width: 390, height: 844 }],
   ]) {
     state = { ...baseline }
+    updates = { Version: '0.2.6', AvailableVersion: '0.2.7', Installed: true, AutoEnabled: false, Checking: false, Installing: false, CanInstall: true }
     offline = false
     exitRequests = 0
     stopRequests = 0
@@ -162,7 +183,7 @@ try {
     await page.screenshot({ path: `${dir}/agent-sync-${label}-failed.png`, fullPage: true })
 
     // A rejected local start must not silently erase the operator's key.
-    await page.getByText('Дополнительные настройки', { exact: true }).click()
+    await page.getByText('Системные параметры', { exact: true }).click()
     await page.locator('#token').fill('x'.repeat(43))
     assert.equal(await page.locator('#start').isEnabled(), true)
     await page.locator('#start').click()
@@ -276,6 +297,35 @@ try {
     assert.deepEqual(posts.map(p => p.path), ['/connect/preview', '/connect/cancel'])
     assert.equal(await cancel.locator('#catalogSearch').isVisible(), true)
     await cancel.close()
+
+    // A common key can be changed independently of the source; updater actions
+    // are explicit and use the same local CSRF protection as other controls.
+    state = { ...baseline, Phase: 'ready', ErrorCode: 0 }
+    updates = { Version: '0.2.6', AvailableVersion: '0.2.7', Installed: true, AutoEnabled: false, Checking: false, Installing: false, CanInstall: true }
+    posts = []
+    const settings = await browser.newPage({ viewport })
+    await settings.goto(url)
+    await settings.getByText('Системные параметры', { exact: true }).click()
+    await settings.locator('#globalKey').fill('g'.repeat(43))
+    await settings.locator('#saveGlobalKey').click()
+    await settings.locator('#globalKeyHint').getByText(/Общий ключ сохранён/).waitFor()
+    assert.equal(await settings.locator('#globalKey').inputValue(), '')
+    assert.equal(await settings.locator('#start').isEnabled(), true)
+    assert.deepEqual(posts.at(-1), { path: '/system/key', body: { Token: 'g'.repeat(43) }, csrf: 'mock-test-csrf' })
+    await settings.locator('#globalResume').check()
+    await settings.locator('#autoUpdate').check()
+    await settings.waitForFunction(() => document.getElementById('autoUpdate').checked && !document.getElementById('autoUpdate').disabled)
+    assert.deepEqual(posts.at(-1), { path: '/updates/auto', body: { Enabled: true }, csrf: 'mock-test-csrf' })
+    settings.once('dialog', d => d.dismiss())
+    await settings.locator('#installUpdate').click()
+    assert.equal(posts.filter(p => p.path === '/updates/install').length, 0)
+    settings.once('dialog', d => d.accept())
+    await settings.locator('#installUpdate').click()
+    await settings.locator('#installUpdate').waitFor()
+    await settings.waitForFunction(() => document.getElementById('installUpdate').disabled && document.getElementById('start').disabled)
+    assert.deepEqual(posts.at(-1), { path: '/updates/install', body: { Confirmed: true }, csrf: 'mock-test-csrf' })
+    assert.equal(await settings.locator('#start').isDisabled(), true)
+    await settings.close()
   }
   console.log('PASS: status / catalog search / manual key / ticket preview and cancellation / blocked and mismatched source / explicit replace / stop / exit / CSRF / network recovery at 390px and desktop')
 } finally {
