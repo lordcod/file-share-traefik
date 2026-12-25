@@ -48,6 +48,28 @@ type sender struct {
 	endpoint string
 }
 
+// Only known, machine-readable server validation codes may influence the
+// message shown to the organizer. Never display arbitrary server response
+// bodies: they could echo private Live Info records or untrusted strings.
+func safeValidationMessage(body io.Reader) string {
+	var response struct {
+		Errors []struct {
+			Field string `json:"field"`
+			Code  string `json:"code"`
+			Event int    `json:"event"`
+		} `json:"errors"`
+	}
+	if json.NewDecoder(io.LimitReader(body, 4096)).Decode(&response) != nil {
+		return ""
+	}
+	for _, issue := range response.Errors {
+		if issue.Field == "resources" && issue.Code == "conflicting_heat_assignment" && issue.Event > 0 && issue.Event <= 100000 {
+			return fmt.Sprintf("Live Info показывает одну заявку в нескольких заплывах дистанции №%d. Проверьте рассев в Meet Manager и перезапустите Live Info.", issue.Event)
+		}
+	}
+	return ""
+}
+
 func newSender(endpoint string) sender {
 	return sender{client: &http.Client{
 		Timeout:       45 * time.Second,
@@ -94,6 +116,12 @@ func (s sender) request(ctx context.Context, endpoint, token string, body []byte
 		return sendReceipt{}, &sendError{code: resp.StatusCode, message: "Сервер отклонил привязку соревнования. Проверьте публикацию и ключ."}
 	case resp.StatusCode >= 500 || resp.StatusCode == 429 || resp.StatusCode == 408:
 		return sendReceipt{}, &sendError{code: resp.StatusCode, retry: true, message: fmt.Sprintf("Сервер временно недоступен (HTTP %d).", resp.StatusCode)}
+	case resp.StatusCode == http.StatusUnprocessableEntity:
+		message := safeValidationMessage(resp.Body)
+		if message == "" {
+			message = "Сервер отклонил данные (HTTP 422). Проверьте рассев и привязку соревнования в Meet Manager."
+		}
+		return sendReceipt{}, &sendError{code: resp.StatusCode, message: message}
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return sendReceipt{}, &sendError{code: resp.StatusCode, message: fmt.Sprintf("Сервер отклонил данные (HTTP %d). Проверьте источник и публикацию.", resp.StatusCode)}
 	}

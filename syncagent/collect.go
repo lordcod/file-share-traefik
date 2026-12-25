@@ -45,6 +45,18 @@ var (
 	ErrIncomplete  = errors.New("Live Info collection incomplete")
 )
 
+// SourceHeatConflict reports a contradictory read-only Live Info response.
+// The same entry was returned by two distinct heats of one event. Sending the
+// source would let the website show an incorrect heat, so retry locally until
+// Meet Manager's Live Info has a consistent view of the reseeded programme.
+type SourceHeatConflict struct {
+	EventNumber string
+}
+
+func (e *SourceHeatConflict) Error() string {
+	return "Live Info показывает одну заявку в нескольких заплывах дистанции №" + e.EventNumber + ". Проверьте рассев в Meet Manager и перезапустите Live Info. Повторим проверку."
+}
+
 const (
 	collectionLimit = 21 << 20
 	requestTimeout  = 6 * time.Second
@@ -477,6 +489,79 @@ func semanticHash(resources map[string]json.RawMessage) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// Reject contradictory source assignments before uploading a snapshot. This
+// checks only the public allowlisted fields of the collected projection. A
+// record listed under both entries and results in the SAME heat is expected;
+// the same record in two DIFFERENT heats of one event is not safe to publish.
+func validateHeatAssignments(resources map[string]json.RawMessage) error {
+	listing, err := object(resources["/events"], "/events")
+	if err != nil {
+		return err
+	}
+	numbers := make(map[string]string)
+	for eventID, raw := range listing {
+		if !numericID.MatchString(eventID) {
+			continue
+		}
+		event, err := object(raw, "event")
+		if err != nil {
+			return err
+		}
+		number, err := requiredID(event["number"], "event number")
+		if err != nil {
+			return err
+		}
+		numbers[eventID] = number
+	}
+	seen := make(map[string]string)
+	for path, raw := range resources {
+		if !strings.HasPrefix(path, "/heats/byid/") {
+			continue
+		}
+		heat, err := object(raw, path)
+		if err != nil {
+			return err
+		}
+		heatID, err := requiredID(heat["id"], "heat")
+		if err != nil {
+			return err
+		}
+		eventID, err := requiredID(heat["eventid"], "heat event")
+		if err != nil {
+			return err
+		}
+		for _, kind := range []string{"entries", "results"} {
+			rawList, ok := heat[kind]
+			if !ok {
+				continue
+			}
+			entries, err := array(rawList, path+"."+kind)
+			if err != nil {
+				return err
+			}
+			for _, item := range entries {
+				entry, err := object(item, path+"."+kind)
+				if err != nil {
+					return err
+				}
+				entryID, err := requiredID(entry["id"], "entry")
+				if err != nil {
+					return err
+				}
+				key := eventID + "/" + entryID
+				if previous := seen[key]; previous != "" && previous != heatID {
+					if number := numbers[eventID]; number != "" {
+						return &SourceHeatConflict{EventNumber: number}
+					}
+					return fmt.Errorf("%w: heat assigned to unknown event", ErrIncomplete)
+				}
+				seen[key] = heatID
+			}
+		}
+	}
+	return nil
+}
+
 func Collect(ctx context.Context, base string, expected MeetIdentity) (map[string]json.RawMessage, string, error) {
 	if expected.Fingerprint == "" && expected.Name == "" && expected.Anchor == "" {
 		return nil, "", fmt.Errorf("%w: expected meet identity required", ErrIncomplete)
@@ -617,6 +702,9 @@ func Collect(ctx context.Context, base string, expected MeetIdentity) (map[strin
 		!sameSemantic(before["/events"], eventsFinal) ||
 		!sameSemantic(before["/events/bysession"], sessionsFinal) {
 		return nil, "", fmt.Errorf("%w: schedule or programme changed during collection; retry", ErrIncomplete)
+	}
+	if err := validateHeatAssignments(before); err != nil {
+		return nil, "", err
 	}
 	hash, err := semanticHash(before)
 	if err != nil {

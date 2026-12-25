@@ -36,6 +36,31 @@ func sampleReplies() map[string]string {
 	}
 }
 
+func TestLocalHeatConflictPreflight(t *testing.T) {
+	resources := map[string]json.RawMessage{
+		"/events":         json.RawMessage(`{"900":{"id":"900","number":68}}`),
+		"/heats/byid/111": json.RawMessage(`{"id":"111","eventid":"900","entries":[{"id":"501"}],"results":[{"id":"501"}]}`),
+		"/heats/byid/112": json.RawMessage(`{"id":"112","eventid":"900","entries":[{"id":"501"}],"results":[]}`),
+	}
+	err := validateHeatAssignments(resources)
+	var conflict *SourceHeatConflict
+	if !errors.As(err, &conflict) || conflict.EventNumber != "68" {
+		t.Fatalf("expected safely classified event 68 heat conflict, got %v", err)
+	}
+	if strings.Contains(err.Error(), "501") || strings.Contains(err.Error(), "900") {
+		t.Fatal("raw start/event ID must not appear in UI")
+	}
+	delete(resources, "/heats/byid/112")
+	if err := validateHeatAssignments(resources); err != nil {
+		t.Fatalf("entries and results in same heat should be allowed: %v", err)
+	}
+	resources["/events"] = json.RawMessage(`{"900":{"id":"900","number":68},"901":{"id":"901","number":69}}`)
+	resources["/heats/byid/112"] = json.RawMessage(`{"id":"112","eventid":"901","entries":[{"id":"501"}],"results":[]}`)
+	if err := validateHeatAssignments(resources); err != nil {
+		t.Fatalf("same start ID in another event should be allowed: %v", err)
+	}
+}
+
 func fixtureServer(t *testing.T, data map[string]string, mutate func(path string, counter int, payload string) (int, string)) (*httptest.Server, *[]string) {
 	t.Helper()
 	var mu sync.Mutex

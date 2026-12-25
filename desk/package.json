@@ -12,7 +12,8 @@
     "smoke:production": "node tests/production-smoke.mjs",
     "smoke:real": "node tests/real-api-smoke.mjs",
     "smoke:athletes": "node tests/athlete-page-smoke.mjs",
-    "smoke:athlete-panel": "node tests/athlete-panel-smoke.mjs"
+    "smoke:athlete-panel": "node tests/athlete-panel-smoke.mjs",
+    "smoke:agent": "node tests/agent-sync-smoke.mjs"
   },
   "dependencies": {
     "@tabler/icons-vue": "^3.59.0",

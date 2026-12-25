@@ -33,6 +33,14 @@ _RESULT_STATUS_CODES = {'0': None, '2': 'DSQ', '3': 'DNS', '6': 'WDR'}
 _BAD_TIME = {'', '0', '0.00', '00.00', '0:00.00', 'NT', 'N.T.'}
 
 
+class ConflictingHeatAssignment(ValueError):
+    """One start is assigned to multiple heats; only the programme number is public."""
+
+    def __init__(self, event_number: int):
+        super().__init__('Live Info содержит противоречивое распределение по заплывам.')
+        self.event_number = event_number
+
+
 def _id(value: Any) -> str:
     return '' if value is None else str(value).strip()
 
@@ -199,10 +207,14 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
     heats = []
     heat_events: dict[str, str] = {}
     event_by_address: dict[str, str] = {}
+    event_numbers: dict[str, int] = {}
     for eid, payload in events_raw.items():
-        number = _optional_int(payload.get('number'), 'event.number')
-        if number is None:
-            raise ValueError(f'У события {eid} отсутствует номер программы.')
+        raw_number = payload.get('number')
+        if not (type(raw_number) is int or isinstance(raw_number, str) and
+                re.fullmatch(r'[+-]?[0-9]+', raw_number.strip())):
+            raise ValueError('Некорректный номер программы Live Info.')
+        number = int(raw_number)
+        event_numbers[eid] = number
         for address in (str(number), eid, _id(payload.get('eid'))):
             if address:
                 if address in event_by_address and event_by_address[address] != eid:
@@ -313,14 +325,17 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
             if roster_ids(old_roster) != roster_ids(new_roster):
                 raise ValueError(f'Несогласованный состав эстафеты {rid}.')
         current['record'].update({k: v for k, v in record.items() if v is not None and v != ''})
-        if hid is None and record.get('heatid') not in ('', None):
-            hid = _id(record['heatid'])
-        if hid:
-            if heat_events.get(hid) != eid:
-                raise ValueError(f'Заплыв {hid} не относится к дистанции {eid}.')
-            if current['heat'] and current['heat'] != hid:
-                raise ValueError(f'Разные заплывы у старта {rid}.')
-            current['heat'] = hid
+        record_heat = _id(record.get('heatid'))
+        # Splash uses zero for an unassigned start. It must not erase a heat
+        # established by another resource, or mask an invalid positive ID.
+        for assigned_heat in (record_heat if record_heat not in ('', '0') else None, hid):
+            if not assigned_heat:
+                continue
+            if heat_events.get(assigned_heat) != eid:
+                raise ValueError(f'Заплыв {assigned_heat} не относится к дистанции {eid}.')
+            if current['heat'] and current['heat'] != assigned_heat:
+                raise ConflictingHeatAssignment(event_numbers[eid])
+            current['heat'] = assigned_heat
         if result:
             current['result'] = True
             place = _optional_int(record.get('place'), 'result.place')

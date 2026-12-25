@@ -89,7 +89,7 @@ func TestSavedPairingRequiresExplicitStartAndStopDisarms(t *testing.T) {
 	if err = a.stopExplicit(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return a.snapshot().Phase == "ready" })
+	waitFor(t, func() bool { return a.snapshot().Phase == "stopped" })
 	if store.p == nil || store.p.Resume {
 		t.Fatal("stop did not persist disarm")
 	}
@@ -110,7 +110,7 @@ func TestSavedPairingRequiresExplicitStartAndStopDisarms(t *testing.T) {
 	}
 	waitFor(t, func() bool { return b.snapshot().ResumeEnabled })
 	b.stop()
-	waitFor(t, func() bool { return b.snapshot().Phase == "ready" })
+	waitFor(t, func() bool { return b.snapshot().Phase == "stopped" })
 }
 func TestResumeRetriesAndRejectsChangedIdentity(t *testing.T) {
 	p := savedFixture()
@@ -129,7 +129,7 @@ func TestResumeRetriesAndRejectsChangedIdentity(t *testing.T) {
 	})
 	a, _ := newAgent(defaultSource, deps, nil)
 	a.resumeSaved()
-	waitFor(t, func() bool { return a.snapshot().Phase == "idle" && !a.snapshot().ResumeEnabled })
+	waitFor(t, func() bool { return a.snapshot().Phase == "failed" && !a.snapshot().ResumeEnabled })
 	if attempts.Load() < 2 || sends.Load() != 0 || store.p.Resume {
 		t.Fatal("unsafe mismatch resume")
 	}
@@ -153,7 +153,10 @@ func TestResumeSameIdentityAndHeartbeatRevocation(t *testing.T) {
 	}
 	a, _ := newAgent(defaultSource, deps, nil)
 	a.resumeSaved()
-	waitFor(t, func() bool { return a.snapshot().Phase == "ready" && a.snapshot().SavedPublication == "" })
+	waitFor(t, func() bool { return a.snapshot().Phase == "failed" && a.snapshot().SavedPublication == "" })
+	if s := a.snapshot(); s.ErrorCode != 401 || s.LastSuccess == "" || s.LastContact == "" || s.ResumeEnabled {
+		t.Fatalf("revoked key state: %+v", s)
+	}
 	if sent.Load() != 2 || beats.Load() != 2 || store.p != nil {
 		t.Fatalf("expected full refresh then revoke: sent=%d beats=%d", sent.Load(), beats.Load())
 	}
@@ -174,7 +177,7 @@ func TestStopBeforeResumeVerification(t *testing.T) {
 	a.resumeSaved()
 	waitFor(t, attempted.Load)
 	a.stop()
-	waitFor(t, func() bool { return a.snapshot().Phase == "idle" })
+	waitFor(t, func() bool { return a.snapshot().Phase == "stopped" })
 	if a.snapshot().Meet != nil || len(a.snapshot().Catalog) != 0 || store.p.Resume {
 		t.Fatal("stale verified pairing or armed resume")
 	}

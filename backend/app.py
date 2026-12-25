@@ -25,6 +25,7 @@ from backend.db import allocate_id, database_path, sync_root_account, closing_db
 from backend.models import MAX_ID, AccessCheck, Login, PasswordReset, RuleCreate, RulePatch, UserCreate, UserPatch
 from backend.errors import PolicyValidationError, policy_response, response_error, validation_response
 from backend.athlete_pages import build_html, decode_request, parse_lenex, publication_location, write_page
+from backend.athlete_pages.live_info import ConflictingHeatAssignment, normalize_live_info
 from backend.athlete_pages.reviews import ReviewStore
 from backend.athlete_pages.storage import publish_snapshot, read_publication
 from backend.athlete_pages.standings import optional_tables
@@ -514,7 +515,6 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
         token = verified_live_token(conn, payload.publication_id, request)
         publication = selected_publication(payload.publication_id)
         try:
-            from backend.athlete_pages.live_info import normalize_live_info
             identity = live_identity(payload.resources)
             if normalized_meet_name(payload.resources['/globals']['name']) != normalized_meet_name(token['expected_name']):
                 error(409, 'Открыто другое соревнование. Отправка остановлена.')
@@ -535,6 +535,10 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
                 if changed:
                     panel_audit(conn, request, 'live-info', 'athletes.live.sync', path,
                                 detail=envelope['revision'])
+        except ConflictingHeatAssignment as exc:
+            return response_error(422, 'Live Info содержит противоречивое распределение по заплывам.',
+                                  fields=[{'field': 'resources', 'code': 'conflicting_heat_assignment',
+                                           'event': exc.event_number}])
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             error(422, 'Некорректные данные Live Info. Проверьте источник.')
         except OSError:

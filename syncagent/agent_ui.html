@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SwimTab · Live Info</title>
+<title>SwimTab Sync</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f2f6fa;color:#193044;font:15px/1.5 system-ui,sans-serif}
 main{max-width:760px;margin:36px auto;padding:0 20px 36px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:24px}
@@ -17,7 +17,13 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid 
 a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.meet{margin-top:12px;border-top:1px solid #e1e9ee;padding-top:12px}
 #meetName{font-weight:650}.status{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:start}.status strong{font-size:16px}
 #phase{font-size:12px;font-weight:650;background:#e8f0f7;color:#41647c;padding:4px 8px;border-radius:5px}
-#error{color:#a33630;background:#fff0ee;border:1px solid #f1d6d2;padding:10px;border-radius:6px;white-space:pre-wrap}
+#phase[data-state="failed"],#phase[data-state="offline"]{background:#fff0ee;color:#a33630}
+#phase[data-state="retry"],#phase[data-state="starting"]{background:#fff3dd;color:#795710}
+#phase[data-state="running"]{background:#e5f4ec;color:#246947}
+#error,#connectionError{color:#a33630;background:#fff0ee;border:1px solid #f1d6d2;padding:10px;border-radius:6px;white-space:pre-wrap}
+#statusCard[data-state="failed"]{border-color:#e4b7b2}
+.status .actions{grid-column:1/-1;margin-top:0}.status .actions button{white-space:normal}
+#runContext,#success,#contact{overflow-wrap:anywhere}
 .actions{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}.actions .primary{flex:1}
 .check{display:flex;align-items:center;gap:8px}.check input{width:17px;min-height:17px;height:17px;flex:none;margin:0;padding:0;accent-color:#166a9d}
 [hidden]{display:none!important}@media(max-width:500px){main{margin:20px auto;padding:0 12px 24px}.card{padding:15px}.row{flex-wrap:wrap}.row input{flex-basis:100%}}
@@ -25,9 +31,16 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 </head>
 <body>
 <main>
-<header><div class="brand">SwimTab <span> / Live Info</span></div><button id="exit" type="button">Выход</button></header>
-<h1>Публикация «Мой старт»</h1>
-<p class="muted">Передача данных из открытого соревнования в Splash Meet Manager.</p>
+<header><div class="brand">SwimTab <span> / Sync</span></div><button id="exit" type="button">Выход</button></header>
+<h1>Публикация из Meet Manager</h1>
+<p class="muted">Автоматическое обновление через Live Info. Для разовой публикации файла LENEX используйте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>.</p>
+<section class="card status" id="statusCard" aria-live="polite">
+  <div><strong>Синхронизация</strong><p id="message">Получаем состояние агента…</p><p id="runContext" class="muted" hidden></p><p id="nextAction" hidden></p><div class="muted" id="contact"></div><div class="muted" id="success"></div></div><span id="phase">—</span>
+  <div class="actions"><button id="stop" type="button" disabled>Остановить</button></div>
+  <div class="muted" style="grid-column:1/-1">Закрытие вкладки не останавливает агент. «Выход» завершает работу; при включённом автовозобновлении следующий запуск восстановит подключение.</div>
+</section>
+<p id="connectionError" role="alert" hidden>Нет связи с локальным агентом. Текущий статус неизвестен.</p>
+<p id="error" role="alert" hidden></p>
 <section class="card">
 <h2>1. Источник</h2>
 <label for="source">Адрес Live Info</label>
@@ -42,7 +55,7 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 <label for="publication">Публикация SwimTab</label>
 <select id="publication"><option value="">Выберите соревнование</option></select>
 <p class="muted">ID публикации: <code id="selectedId">—</code></p>
-<p class="muted">Откройте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>, выберите эту публикацию → «Мой старт» → Live Info. Создайте ключ для обнаруженного названия соревнования.</p>
+<p class="muted">Откройте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>, выберите эту публикацию и настройте Live Info. Скопируйте ключ для обнаруженного названия соревнования.</p>
 <label for="token">Ключ Live Info</label>
 <input id="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из панели">
 <p id="savedHint" class="muted" hidden></p>
@@ -54,42 +67,39 @@ a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.me
 </div>
 <div id="startupOptions" hidden>
   <label class="check"><input id="startup" type="checkbox"> Запускать агент при входе в Windows</label>
-  <p class="muted">Автозапуск сам по себе не включает синхронизацию.</p>
+  <p class="muted">Автозапуск сам по себе не включает синхронизацию. Храните приложение в постоянной папке.</p>
 </div>
 <p class="muted" id="configError" role="alert" hidden></p>
-<div class="actions"><button id="start" type="button" class="primary">Запустить синхронизацию</button><button id="stop" type="button">Остановить</button></div>
+<div class="actions"><button id="start" type="button" class="primary" disabled>Запустить синхронизацию</button></div>
 </section>
-<section class="card status" aria-live="polite">
-<div><strong>Состояние</strong><p id="message"></p><div class="muted" id="success"></div><p class="muted">Закрытие вкладки не останавливает агент. Для завершения работы используйте «Выход».</p></div><span id="phase">—</span>
-</section>
-<p id="error" role="alert" hidden></p>
 </main>
 <script nonce="__CSRF__">
 "use strict";
 const csrf="__CSRF__";
 const $=id=>document.getElementById(id);
-let state=null, selected="", catalogKey="", initialized=false, busy=false, exited=false, refreshing=false, actionVersion=0;
-const active=s=>["running","retry","stopping"].includes(s.Phase);
-const phaseText={idle:"Не запущен",detecting:"Поиск",ready:"Готов",running:"Работает",retry:"Повтор",stopping:"Остановка"};
+let state=null, selected="", catalogKey="", initialized=false, busy=false, exited=false, refreshing=false, disconnected=false, actionVersion=0;
+const active=s=>["starting","running","retry","stopping"].includes(s.Phase);
+const phaseText={idle:"Не запущена",detecting:"Поиск",ready:"Ожидает запуска",starting:"Подключение",running:"Синхронизируется",retry:"Повторная попытка",stopping:"Остановка",stopped:"Остановлена",failed:"Остановлена с ошибкой",offline:"Статус неизвестен",exited:"Агент закрыт"};
+function showPhase(phase){$("phase").textContent=phaseText[phase]||phase;$("phase").dataset.state=phase;$("statusCard").dataset.state=phase}
 function error(message){$("error").hidden=!message;$("error").textContent=message||""}
 function controls(){
   if(!state)return;
-  const locked=active(state)||state.Phase==="detecting"||busy||exited;
+  const locked=active(state)||state.Phase==="detecting"||busy||exited||disconnected;
   $("source").disabled=locked;$("detect").disabled=locked;
   $("search").disabled=locked||!state.Catalog?.length;
   $("publication").disabled=locked||!state.Catalog?.length;
   $("token").disabled=locked;
   const savedUsable=state.SavedUsable&&selected===state.SavedPublication;
-  $("start").disabled=locked||!selected||(!$("token").value.trim()&&!savedUsable)||$("source").value.trim()!==state.Source;
+  $("start").disabled=locked||!state.SourceVerified||!state.Catalog?.some(e=>e.ID===selected)||(!$("token").value.trim()&&!savedUsable)||$("source").value.trim()!==state.Source;
   $("remember").disabled=locked;
   $("resume").disabled=locked||!$("remember").checked;
-  $("startup").disabled=busy||exited;
+  $("startup").disabled=busy||exited||disconnected;
   $("forget").disabled=locked;
   $("savedHint").hidden=!state.SavedPublication;
   $("savedHint").textContent=savedUsable?"Можно использовать сохранённый ключ для этой публикации, оставив поле пустым.":"Сохранённое подключение: "+(state.SavedPublication||"")+". Для другой привязки нужен новый ключ.";
   $("token").placeholder=savedUsable?"Сохранённый ключ (не показывается)":"Ключ из панели";
-  $("stop").disabled=(!active(state)&&!state.ResumeEnabled)||state.Phase==="stopping"||busy||exited;
-  $("exit").disabled=busy||exited;
+  $("stop").disabled=(!active(state)&&!state.ResumeEnabled)||state.Phase==="stopping"||busy||exited||disconnected;
+  $("exit").disabled=busy||exited||disconnected;
   $("selectedId").textContent=selected||"—";
 }
 function options(){
@@ -100,7 +110,7 @@ function options(){
   const filtered=list.filter(e=>e.ID===selected||!query||(e.Title+" "+e.ID).toLocaleLowerCase("ru").includes(query));
   filtered.sort((a,b)=>Number(matches.has(b.ID))-Number(matches.has(a.ID))||b.Year-a.Year||a.Title.localeCompare(b.Title,"ru"));
   $("publication").replaceChildren(new Option("Выберите соревнование",""));
-  for(const entry of filtered) $("publication").append(new Option((matches.has(entry.ID)?"Совпадение · ":"")+entry.Title+" · "+entry.ID,entry.ID));
+  for(const entry of filtered) $("publication").append(new Option((matches.has(entry.ID)?"Совпадение · ":"")+entry.Title+" · "+(entry.SessionDates?.join(", ")||entry.Year||"")+" · "+entry.ID,entry.ID));
   $("publication").value=selected;
 }
 function render(next){
@@ -120,13 +130,25 @@ function render(next){
   }
   if(active(next)&&next.Selected!==selected){selected=next.Selected;options()}
   $("meet").hidden=!next.Meet;
-  $("meetName").textContent=next.Meet?.Name||"";
+  $("meetName").textContent=next.Meet?(next.SourceVerified?"":"Сохранённое соревнование: ")+next.Meet.Name:"";
   $("meetMeta").textContent=[next.Meet?.City,...(next.Meet?.Dates||[])].filter(Boolean).join(" · ");
   const count=next.Matches?.length||0;
   $("matchHint").textContent=!next.Catalog?.length?"Сначала обнаружьте соревнование и загрузите каталог.":count===1?"Найдено одно совпадение. Проверьте выбранную публикацию.":count>1?"Найдено несколько совпадений. Выберите нужную публикацию.":"Точного совпадения нет. Выберите публикацию вручную.";
-  $("phase").textContent=phaseText[next.Phase]||next.Phase;
+  showPhase(next.Phase);
   $("message").textContent=next.Message;
-  $("success").textContent=next.LastSuccess?"Последняя успешная передача: "+new Date(next.LastSuccess).toLocaleString("ru-RU")+" · отправлено снимков: "+next.Sent+" · версия: "+next.Revision:"Успешных передач пока нет.";
+  const runContext=[next.RunMeet&&("Источник: "+next.RunMeet),next.RunPublication&&("Публикация: "+next.RunPublication)].filter(Boolean).join(" → ");
+  $("runContext").hidden=!runContext;
+  $("runContext").textContent=runContext?((next.Phase==="failed"||next.Phase==="stopped")?"Последнее подключение · ":"")+runContext:"";
+  let nextAction="";
+  if(next.Phase==="failed"){
+    if(next.ErrorCode===401)nextAction="Создайте новый ключ в панели SwimTab, затем запустите синхронизацию.";
+    else if(!next.SourceVerified)nextAction="Проверьте открытое соревнование и нажмите «Обнаружить».";
+    else nextAction="Проверьте источник и публикацию, устраните причину ошибки и запустите синхронизацию снова.";
+  }else if(next.Phase==="stopped")nextAction=next.SourceVerified?"Для продолжения нажмите «Запустить синхронизацию».":"Для продолжения обнаружьте соревнование заново.";
+  $("nextAction").hidden=!nextAction;$("nextAction").textContent=nextAction;
+  const formatDate=value=>new Date(value).toLocaleString("ru-RU");
+  $("contact").textContent=next.LastContact?"Последнее подтверждение связи с сервером: "+formatDate(next.LastContact):active(next)?"Связь с сервером в этом запуске ещё не подтверждена.":"";
+  $("success").textContent=next.LastSuccess?((next.Phase==="running"?"Последняя успешная публикация: ":"Последняя успешная публикация (история): ")+formatDate(next.LastSuccess)+" · передач: "+next.Sent+(next.Phase==="running"?"":" · не подтверждает текущую синхронизацию")):"Успешных публикаций пока нет.";
   controls();
 }
 async function request(path,body){
@@ -136,17 +158,19 @@ async function request(path,body){
 async function refresh(){
   if(exited||busy||refreshing)return;
   refreshing=true;const version=actionVersion;
-  try {const r=await fetch("/state",{cache:"no-store"});if(!r.ok)throw Error();const next=await r.json();if(!busy&&!exited&&version===actionVersion)render(next)}
-  catch {if(!busy&&!exited&&version===actionVersion)error("Нет связи с локальным агентом.")}
+  try {const r=await fetch("/state",{cache:"no-store"});if(!r.ok)throw Error();const next=await r.json();if(!busy&&!exited&&version===actionVersion){disconnected=false;$("connectionError").hidden=true;render(next)}}
+  catch {if(!busy&&!exited&&version===actionVersion){disconnected=true;$("connectionError").hidden=false;showPhase("offline");$("message").textContent="Не удалось обновить состояние агента.";$("nextAction").hidden=true;$("contact").textContent="";if(state?.LastSuccess)$("success").textContent="Последняя известная успешная публикация (история): "+new Date(state.LastSuccess).toLocaleString("ru-RU");controls()}}
   finally {refreshing=false}
 }
 async function action(path,body){
   if(busy||exited)return;
   busy=true;actionVersion++;error("");controls();
+  if(path==="/detect"){showPhase("detecting");$("message").textContent="Проверяем Live Info и каталог…"}
   try{
     const next=await request(path,body);
-    if(path==="/exit"){exited=true;$("message").textContent="Агент завершил работу. Вкладку можно закрыть.";return}
+    if(path==="/exit"){exited=true;showPhase("exited");$("message").textContent="Агент завершил работу. Вкладку можно закрыть.";$("nextAction").hidden=true;$("contact").textContent="";if(state?.LastSuccess)$("success").textContent="Последняя успешная публикация (история): "+new Date(state.LastSuccess).toLocaleString("ru-RU");return}
     if(path==="/detect")$("source").value=next.Source;
+    if(path==="/start")$("token").value="";
     render(next);
   }catch(e){error(e.message||"Не удалось выполнить действие.")}
   finally{busy=false;controls();if(!exited)await refresh()}
@@ -160,7 +184,7 @@ $("remember").addEventListener("change",()=>{if(!$("remember").checked)$("resume
 $("resume").addEventListener("change",controls);
 $("startup").addEventListener("change",()=>action("/startup",{Enabled:$("startup").checked}));
 $("forget").addEventListener("click",()=>{$("remember").checked=false;$("resume").checked=false;action("/forget",{})});
-$("start").addEventListener("click",()=>{const token=$("token").value;$("token").value="";action("/start",{PublicationID:selected,Token:token,Remember:$("remember").checked,Resume:$("resume").checked})});
+$("start").addEventListener("click",()=>action("/start",{PublicationID:selected,Token:$("token").value,Remember:$("remember").checked,Resume:$("resume").checked}));
 $("stop").addEventListener("click",()=>action("/stop",{}));
 $("exit").addEventListener("click",()=>action("/exit",{}));
 refresh();setInterval(refresh,1500);

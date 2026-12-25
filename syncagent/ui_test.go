@@ -178,7 +178,7 @@ func TestAgentExplicitStartFixedTargetAndMeetChange(t *testing.T) {
 		t.Fatal("source changed while running")
 	}
 	changed.Store(true)
-	waitFor(t, func() bool { return a.snapshot().Phase == "idle" })
+	waitFor(t, func() bool { return a.snapshot().Phase == "failed" })
 	if sent.Load() != 1 {
 		t.Fatal("changed meet sent")
 	}
@@ -187,6 +187,9 @@ func TestAgentExplicitStartFixedTargetAndMeetChange(t *testing.T) {
 	}
 	if a.snapshot().LastSuccess == "" {
 		t.Fatal("last success lost")
+	}
+	if s := a.snapshot(); s.SourceVerified || s.RunMeet != "Test meet" || s.RunPublication != "Another meet" {
+		t.Fatal("failed run context lost or stale source accepted")
 	}
 	w := httptest.NewRecorder()
 	a.ServeHTTP(w, httptest.NewRequest("GET", origin+"/", nil))
@@ -211,10 +214,16 @@ func TestAgentRetriesThenStopsOnConflict(t *testing.T) {
 	if err := a.start("2026/A/01", strings.Repeat("x", 43)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return a.snapshot().Phase == "idle" })
+	waitFor(t, func() bool { return a.snapshot().Phase == "failed" })
 	time.Sleep(50 * time.Millisecond)
 	if sent.Load() != 2 || a.snapshot().LastSuccess != "" {
 		t.Fatal("conflict did not stop")
+	}
+	if s := a.snapshot(); s.ErrorCode != 409 || s.SourceVerified || s.Selected != "" || s.RunPublication != "Test meet" {
+		t.Fatal("conflict did not invalidate the binding while retaining context")
+	}
+	if err := a.start("2026/A/01", strings.Repeat("x", 43)); err == nil {
+		t.Fatal("conflict allowed restart without detection")
 	}
 }
 
@@ -236,5 +245,102 @@ func TestStopCancelsCollect(t *testing.T) {
 	}
 	waitFor(t, started.Load)
 	a.stop()
-	waitFor(t, func() bool { return a.snapshot().Phase == "ready" })
+	waitFor(t, func() bool { return a.snapshot().Phase == "stopped" })
+}
+
+func TestAgentStartingThenThreeSuccessesAnd422(t *testing.T) {
+	first := make(chan struct{})
+	var collected, sent atomic.Int32
+	a := testAgent(t, func(ctx context.Context, _ string, _ MeetIdentity) (map[string]json.RawMessage, string, error) {
+		if collected.Add(1) == 1 {
+			select {
+			case <-first:
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			}
+		}
+		return nil, fmt.Sprint(collected.Load()), nil
+	}, func(context.Context, string, string, map[string]json.RawMessage) (sendReceipt, error) {
+		n := sent.Add(1)
+		if n == 4 {
+			return sendReceipt{}, &sendError{code: 422, message: "Сервер отклонил данные (HTTP 422)."}
+		}
+		return sendReceipt{Published: true, Revision: fmt.Sprintf("r%d", n)}, nil
+	})
+	if err := a.detect(context.Background(), defaultSource); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.start("2026/A/01", strings.Repeat("x", 43)); err != nil {
+		t.Fatal(err)
+	}
+	if s := a.snapshot(); s.Phase != "starting" || s.LastContact != "" || s.LastSuccess != "" {
+		t.Fatalf("premature confirmation: %+v", s)
+	}
+	close(first)
+	waitFor(t, func() bool { return a.snapshot().Phase == "failed" })
+	waitFor(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return !a.activeLocked() })
+	s := a.snapshot()
+	if s.ErrorCode != 422 || s.Sent != 3 || s.Revision != "r3" || s.LastSuccess == "" || s.LastContact != s.LastSuccess || !s.SourceVerified || s.RunPublication != "Test meet" || !strings.Contains(s.Message, "остановлена") {
+		t.Fatalf("wrong terminal state: %+v", s)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if sent.Load() != 4 {
+		t.Fatal("terminal 422 was retried")
+	}
+}
+
+func TestAgentHeartbeatUpdatesContactWithoutNewPublication(t *testing.T) {
+	var sent atomic.Int32
+	a := testAgent(t, func(context.Context, string, MeetIdentity) (map[string]json.RawMessage, string, error) {
+		return nil, "unchanged", nil
+	}, func(context.Context, string, string, map[string]json.RawMessage) (sendReceipt, error) {
+		sent.Add(1)
+		return sendReceipt{Published: true, Revision: "r1"}, nil
+	})
+	a.deps.heartbeatInterval = 10 * time.Millisecond
+	a.deps.heartbeat = func(context.Context, string, string) (sendReceipt, error) {
+		return sendReceipt{Published: true, Revision: "r1"}, nil
+	}
+	if err := a.detect(context.Background(), defaultSource); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.start("2026/A/01", strings.Repeat("x", 43)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		s := a.snapshot()
+		return s.LastSuccess != "" && s.LastContact != s.LastSuccess
+	})
+	if s := a.snapshot(); s.Phase != "running" || s.Sent != 1 || sent.Load() != 1 {
+		t.Fatalf("heartbeat was counted as a publication: %+v", s)
+	}
+}
+
+func TestAgentRetriesLocalHeatConflictWithoutSending(t *testing.T) {
+	var repaired atomic.Bool
+	var sent atomic.Int32
+	a := testAgent(t, func(context.Context, string, MeetIdentity) (map[string]json.RawMessage, string, error) {
+		if !repaired.Load() {
+			return nil, "", &SourceHeatConflict{EventNumber: "12"}
+		}
+		return nil, "valid", nil
+	}, func(context.Context, string, string, map[string]json.RawMessage) (sendReceipt, error) {
+		sent.Add(1)
+		return sendReceipt{Published: true, Revision: "r1"}, nil
+	})
+	if err := a.detect(context.Background(), defaultSource); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.start("2026/A/01", strings.Repeat("x", 43)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return a.snapshot().Phase == "retry" })
+	if s := a.snapshot(); sent.Load() != 0 || s.LastContact != "" || !strings.Contains(s.Message, "12") || !strings.Contains(s.Message, "рассев") {
+		t.Fatalf("unexpected local conflict state: %+v", s)
+	}
+	repaired.Store(true)
+	waitFor(t, func() bool { return a.snapshot().Phase == "running" })
+	if sent.Load() != 1 {
+		t.Fatal("repair did not resume publication")
+	}
 }

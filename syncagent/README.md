@@ -2,6 +2,8 @@
 
 Windows-клиент для Splash Meet Manager Live Info. LENEX и Live Info используют один серверный формат публикации.
 
+**Скачать для Windows:** [последняя версия SwimTab Sync 0.2.1](https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.1/SwimTab-Sync.exe) · [все выпуски на GitHub](https://github.com/lordcod/file-share-traefik/releases).
+
 ## Запуск
 
 1. Запустите Live Info в Meet Manager и `SwimTab-Sync.exe` на том же компьютере.

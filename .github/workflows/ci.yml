@@ -57,6 +57,8 @@ jobs:
         working-directory: desk
       - run: npx playwright install --with-deps chromium
         working-directory: desk
+      - run: npm run smoke:agent
+        working-directory: desk
       - run: python scripts/render-athlete-fixture.py
       - run: npm run smoke:athletes
         working-directory: desk

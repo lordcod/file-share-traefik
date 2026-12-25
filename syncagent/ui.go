@@ -52,6 +52,11 @@ type publicState struct {
 	Selected          string
 	Phase             string
 	Message           string
+	ErrorCode         int
+	RunMeet           string
+	RunPublication    string
+	SourceVerified    bool
+	LastContact       string
 	LastSuccess       string
 	Revision          string
 	Sent              int
@@ -209,6 +214,11 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	a.state.Catalog = nil
 	a.state.Matches = nil
 	a.state.Selected = ""
+	a.state.RunMeet = ""
+	a.state.RunPublication = ""
+	a.state.SourceVerified = false
+	a.state.ErrorCode = 0
+	a.state.LastContact = ""
 	a.state.LastSuccess = ""
 	a.state.Revision = ""
 	a.state.Sent = 0
@@ -247,6 +257,7 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.identity = identity
+	a.state.SourceVerified = true
 	a.state.Meet = &publicMeet{Name: identity.Name, City: identity.City, Number: identity.Number, Dates: identity.Dates}
 	a.state.Catalog = catalog
 	a.state.Matches = matchIDs
@@ -285,10 +296,12 @@ func (a *agent) startWithOptions(publicationID, token string, remember, resume b
 	if a.identity.Name == "" || len(a.state.Catalog) == 0 {
 		return errors.New("Сначала обнаружьте соревнование и загрузите каталог.")
 	}
+	targetTitle := ""
 	found := false
 	for _, entry := range a.state.Catalog {
 		if entry.ID == publicationID {
 			found = true
+			targetTitle = entry.Title
 			break
 		}
 	}
@@ -324,7 +337,14 @@ func (a *agent) startWithOptions(publicationID, token string, remember, resume b
 		a.state.Sent = 0
 	}
 	a.state.Selected = publicationID
-	a.state.Phase = "running"
+	a.state.RunMeet = a.identity.Name
+	a.state.RunPublication = targetTitle
+	if a.state.RunPublication == "" {
+		a.state.RunPublication = publicationID
+	}
+	a.state.ErrorCode = 0
+	a.state.LastContact = ""
+	a.state.Phase = "starting"
 	a.state.Message = "Получаем первый снимок Live Info..."
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
@@ -371,9 +391,14 @@ func (a *agent) resumeSaved() {
 	p := *a.saved
 	a.state.Source = p.Source
 	a.state.Selected = p.PublicationID
+	a.state.RunMeet = p.Identity.Name
+	a.state.RunPublication = p.PublicationID
+	a.state.SourceVerified = false
+	a.state.ErrorCode = 0
+	a.state.LastContact = ""
 	a.state.Meet = &publicMeet{Name: p.Identity.Name, City: p.Identity.City, Number: p.Identity.Number, Dates: p.Identity.Dates}
 	a.state.Catalog = []publicEntry{{ID: p.PublicationID, Title: p.Identity.Name}}
-	a.state.Phase = "retry"
+	a.state.Phase = "starting"
 	a.state.Message = "Проверяем сохранённое соревнование перед возобновлением."
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
@@ -394,14 +419,14 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.state.Phase == "stopping" || ctx.Err() != nil {
-			a.state.Phase = "ready"
-			a.state.Message = "Синхронизация остановлена. Последняя публикация сохранена."
+			a.state.Phase = "stopped"
+			a.state.Message = "Синхронизация остановлена."
 			if a.identity.Name == "" {
-				a.state.Phase = "idle"
 				a.state.Meet = nil
 				a.state.Catalog = nil
 				a.state.Matches = nil
 				a.state.Selected = ""
+				a.state.SourceVerified = false
 				a.updateSavedLocked()
 			}
 		}
@@ -432,6 +457,7 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 					a.mu.Lock()
 					if ctx.Err() == nil {
 						a.identity = actual
+						a.state.SourceVerified = true
 						a.state.Meet = &publicMeet{Name: actual.Name, City: actual.City, Number: actual.Number, Dates: actual.Dates}
 						a.updateSavedLocked()
 					}
@@ -451,8 +477,9 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 			if a.state.Phase != "stopping" {
 				_ = a.disarmLocked()
 				a.identity = MeetIdentity{}
-				a.state.Phase = "idle"
+				a.state.Phase = "failed"
 				a.state.Message = "В Meet Manager открыто другое соревнование. Отправка остановлена. Выполните обнаружение заново."
+				a.state.SourceVerified = false
 				a.state.Meet = nil
 				a.state.Catalog = nil
 				a.state.Matches = nil
@@ -463,7 +490,12 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 			return
 		}
 		if err != nil {
-			a.setProgress("retry", "Live Info временно недоступен или снимок неполный. Повторим получение данных.")
+			var conflict *SourceHeatConflict
+			if errors.As(err, &conflict) {
+				a.setProgress("retry", conflict.Error())
+			} else {
+				a.setProgress("retry", "Live Info временно недоступен или снимок неполный. Повторим получение данных.")
+			}
 		} else if haveSuccess && hash != "" && hash == lastHash {
 			if a.deps.heartbeat != nil && time.Since(lastHeartbeat) >= a.deps.heartbeatInterval {
 				lastHeartbeat = time.Now()
@@ -478,13 +510,21 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 						return
 					}
 					a.setProgress("retry", "Нет подтверждения связи с сервером. Повторим проверку.")
-				} else if !receipt.Published || receipt.Revision != lastRevision {
-					haveSuccess = false
-					delay = a.deps.interval
-					a.setProgress("running", "Версия на сервере изменилась. Передадим полный снимок.")
 				} else {
 					delay = a.deps.interval
-					a.setProgress("running", "Данные не изменились. Связь с сервером подтверждена.")
+					a.mu.Lock()
+					if a.state.Phase != "stopping" {
+						a.state.LastContact = time.Now().Format(time.RFC3339Nano)
+						if !receipt.Published || receipt.Revision != lastRevision {
+							haveSuccess = false
+							a.state.Phase = "starting"
+							a.state.Message = "Публикация на сервере изменилась. Передаём данные заново."
+						} else {
+							a.state.Phase = "running"
+							a.state.Message = "Данные не изменились. Связь с сервером подтверждена."
+						}
+					}
+					a.mu.Unlock()
 				}
 			} else if a.snapshot().Phase != "retry" {
 				delay = a.deps.interval
@@ -505,7 +545,8 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 				if a.state.Phase != "stopping" {
 					a.state.Phase = "running"
 					a.state.Message = "Данные переданы. Ожидаем обновления."
-					a.state.LastSuccess = time.Now().Format(time.RFC3339)
+					a.state.LastSuccess = time.Now().Format(time.RFC3339Nano)
+					a.state.LastContact = a.state.LastSuccess
 					a.state.Revision = receipt.Revision
 					a.state.Sent++
 					if pending != nil {
@@ -559,11 +600,12 @@ func (a *agent) bindingFailed(failure *sendError) {
 		}
 		a.updateSavedLocked()
 	}
-	a.state.Phase = "ready"
-	a.state.Message = failure.message
+	a.state.Phase = "failed"
+	a.state.ErrorCode = failure.code
+	a.state.Message = "Синхронизация остановлена. " + failure.message
 	if failure.code == 409 {
 		a.identity = MeetIdentity{}
-		a.state.Phase = "idle"
+		a.state.SourceVerified = false
 		a.state.Meet = nil
 		a.state.Catalog = nil
 		a.state.Matches = nil

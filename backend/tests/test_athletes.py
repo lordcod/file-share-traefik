@@ -357,6 +357,54 @@ def test_live_token_identity_revoke_and_equal_sources(prepared):
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
 
 
+def test_live_conflicting_heat_error_preserves_last_good_publication(prepared, monkeypatch):
+    from backend.tests.test_live_info import add_conflicting_heat, sample_resources
+    client, _, folder = prepared
+    publication_id = '2026/GNP/01'
+    resources = sample_resources()
+    for session in resources['/globals']['sessions'] + resources['/events/bysession']['sessions']:
+        session['date'] = '2026-12-25'
+    resources['/events']['9001']['number'] = 68
+    resources['/entries/68'] = resources.pop('/entries/1')
+    target = {'publication_id': publication_id}
+    body = {**target, 'resources': resources}
+    issued = client.post('/api/athletes/live/token', json={**target, 'expected_name': resources['/globals']['name']})
+    assert issued.status_code == 200
+    auth = {'Authorization': 'Bearer ' + issued.json()['token']}
+    sync_url = '/api/athletes/live/sync'
+    status_url = '/api/athletes/status?publication_id=' + publication_id
+
+    first = client.post(sync_url, json=body, headers=auth)
+    assert first.status_code == 200, first.text
+    published = (folder / 'athletes.json').read_bytes()
+    html = (folder / 'athletes.html').read_bytes()
+    previous_status = client.get(status_url).json()
+    # Detect accidental last_seen writes even when tests run in the same second.
+    monkeypatch.setattr('backend.app.utc_now', lambda: '2026-12-26T00:00:00Z')
+    add_conflicting_heat(resources)
+    resources['/heats/byid/103']['entries'][0]['nametext'] = 'PRIVATE_ATHLETE_NAME'
+    rejected = client.post(sync_url, json=body, headers=auth)
+    assert rejected.status_code == 422
+    assert rejected.json() == {
+        'detail': 'Live Info содержит противоречивое распределение по заплывам.',
+        'errors': [{'field': 'resources', 'code': 'conflicting_heat_assignment', 'event': 68}],
+    }
+    assert rejected.headers['cache-control'] == 'no-store'
+    assert (folder / 'athletes.json').read_bytes() == published
+    assert (folder / 'athletes.html').read_bytes() == html
+    assert client.get(status_url).json() == previous_status
+    assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+
+    # Once the source is consistent again, a WDR without a heat may be published.
+    resources['/heats/byid/103']['entries'].clear()
+    resources['/entries/68']['entries'].append({'id': '700', 'athleteid': '2', 'clubid': '31',
+                                                 'status': '6', 'heatid': '0', 'lane': 0})
+    recovered = client.post(sync_url, json=body, headers=auth)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()['changed']
+    assert recovered.json()['revision'] != first.json()['revision']
+
+
 def test_live_optional_tables_public_projection():
     from backend.athlete_pages.standings import optional_tables
     source = {'/medals': {'categories': [{'name': 'Общий', 'teams': [{'name': 'Клуб', 'place': 1, 'medals': [3, 2, 1]}]}]},

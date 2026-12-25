@@ -5,7 +5,7 @@ import hashlib
 
 import pytest
 
-from backend.athlete_pages.live_info import normalize_live_info
+from backend.athlete_pages.live_info import ConflictingHeatAssignment, normalize_live_info
 from backend.athlete_pages.model import CompetitionSnapshot
 
 
@@ -169,6 +169,69 @@ def test_native_entry_status_is_preserved_or_mapped_when_verified(raw, normalize
     source['/entries/1']['entries'][0]['status'] = raw
     snapshot = normalize_live_info(source)
     assert snapshot.starts[0].status == normalized
+
+
+def add_conflicting_heat(source):
+    """The same start appears in two otherwise valid direct heat responses."""
+    source['/events']['9001']['heats'].append({'id': '103', 'code': '3'})
+    source['/events/bysession']['sessions'][0]['events'][0]['heats'].append({'id': '103'})
+    source['/heats/byid/103'] = {
+        'id': '103', 'eventid': '9001', 'status': 2, 'entries': [
+            {'id': '500', 'athleteid': '1', 'lane': 3}], 'results': []}
+
+
+@pytest.mark.parametrize('number', [68, '68'])
+def test_conflicting_heat_assignments_report_programme_number(number):
+    source = sample_resources()
+    source['/events']['9001']['number'] = number
+    source['/entries/68'] = source.pop('/entries/1')
+    add_conflicting_heat(source)
+    before = deepcopy(source)
+    with pytest.raises(ConflictingHeatAssignment) as raised:
+        normalize_live_info(source)
+    assert raised.value.event_number == 68
+    assert type(raised.value.event_number) is int
+    assert str(raised.value) == 'Live Info содержит противоречивое распределение по заплывам.'
+    assert source == before
+
+
+@pytest.mark.parametrize('number', [True, 68.5, '68.5', 'not-an-integer'])
+def test_invalid_programme_number_is_rejected_before_conflict_reporting(number):
+    source = sample_resources()
+    source['/events']['9001']['number'] = number
+    add_conflicting_heat(source)
+    with pytest.raises(ValueError, match='Некорректный номер программы') as raised:
+        normalize_live_info(source)
+    assert not isinstance(raised.value, ConflictingHeatAssignment)
+
+
+@pytest.mark.parametrize('heatid', [0, '0', None, ''])
+@pytest.mark.parametrize(('raw_status', 'expected_status'), [('6', 'WDR'), ('0', None)])
+def test_unassigned_heat_does_not_reject_unscheduled_start(heatid, raw_status, expected_status):
+    source = sample_resources()
+    source['/entries/1']['entries'].append({'id': '700', 'athleteid': '2', 'clubid': '31',
+                                             'status': raw_status, 'heatid': heatid, 'lane': 0})
+    snapshot = normalize_live_info(source)
+    start = next(s for s in snapshot.starts if s.athleteIds == (stable_id('2'),))
+    assert start.heatId is None
+    assert start.status == expected_status
+
+
+@pytest.mark.parametrize('heatid', [0, '0'])
+def test_zero_heat_does_not_erase_assignment_from_other_resources(heatid):
+    source = sample_resources()
+    source['/entries/1']['entries'][0].update(heatid=heatid)
+    source['/heats/byid/101']['entries'][0].update(heatid=heatid)
+    snapshot = normalize_live_info(source)
+    assert snapshot.starts[0].heatId == '101'
+
+
+@pytest.mark.parametrize('path', ['/entries/1', '/heats/byid/101'])
+def test_unknown_positive_heat_is_still_rejected(path):
+    source = sample_resources()
+    source[path]['entries'][0].update(heatid='999')
+    with pytest.raises(ValueError, match='Заплыв 999 не относится к дистанции'):
+        normalize_live_info(source)
 
 
 @pytest.mark.parametrize('mutate', [
