@@ -448,13 +448,17 @@ async function pollFile(): Promise<void> {
             <input id="maker-live-token" class="maker-text-input" :value="liveToken" readonly autocomplete="off" spellcheck="false" />
             <button type="button" class="maker-copy" @click="copyToken">{{ tokenCopied ? 'Скопировано' : 'Копировать' }}</button>
           </div>
-          <p class="maker-hint">Сохраните токен в настройках агента. После закрытия этой формы его нельзя будет посмотреть снова.</p>
+          <p class="maker-hint">Скопируйте токен в запущенный агент. После закрытия этой формы его нельзя будет посмотреть снова.</p>
         </div>
         <p v-if="liveError" class="maker-error" role="alert">{{ liveError }}</p>
         <p v-if="demo" class="maker-hint">В демонстрационном режиме подключение недоступно.</p>
       </section>
       <section class="maker-step maker-last" aria-labelledby="maker-sync-heading">
-        <div class="maker-step-header"><span class="maker-number">3</span><div><h4 id="maker-sync-heading">Настройки агента</h4><p>Агент Go будет доступен после настройки Linux-сервера.</p></div></div>
+        <div class="maker-step-header"><span class="maker-number">3</span><div><h4 id="maker-sync-heading">Подключить агент</h4><p>Запустите SwimTab Sync на компьютере с Meet Manager и выберите найденное соревнование.</p></div></div>
+        <div class="maker-agent-links" v-if="!demo">
+          <a href="https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.1.0/SwimTab-Sync.exe" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync.exe <IconArrowUpRight :size="14" /></a>
+          <a href="http://127.0.0.1:18765/" target="_blank" rel="noopener noreferrer">Открыть запущенный агент <IconArrowUpRight :size="14" /></a>
+        </div>
         <div class="maker-address"><span>URL СИНХРОНИЗАЦИИ</span><code>{{ syncUrl }}</code></div>
         <div class="maker-address maker-config"><span>ID ПУБЛИКАЦИИ</span><code>{{ publication.id }}</code></div>
         <div class="maker-address maker-config"><span>АДРЕС СТРАНИЦЫ</span><code>/{{ publication.id }}/athletes.html</code></div>
@@ -520,6 +524,9 @@ async function pollFile(): Promise<void> {
 .maker-publish{margin-top:12px;width:100%;min-height:44px}
 .maker-watch-button{display:block;margin-top:8px;padding:4px 0;border:0;background:none;color:var(--accent);font:inherit;font-size:12px;text-align:left;cursor:pointer;text-decoration:underline}
 .maker-watch-button:disabled{opacity:.55;cursor:default}
+.maker-agent-links{display:grid;gap:8px;margin:0 0 14px}
+.maker-agent-links a{display:inline-flex;align-items:center;gap:5px;color:var(--accent);font-size:12px;font-weight:650;text-decoration:none}
+.maker-agent-links a:hover{text-decoration:underline}
 .maker-success{display:flex;align-items:flex-start;gap:8px;margin-top:13px;padding:12px;background:#f0faf4;border:1px solid #cce4d6;color:#296850;border-radius:6px;font-size:12px}
 .maker-success>div{display:grid;gap:7px}
 @media(max-width:500px){.athlete-maker{padding:18px 17px 22px}}

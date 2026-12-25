@@ -9,3 +9,4 @@ private/
 .deploy/
 __pycache__/
 *.py[cod]
+syncagent/*.exe

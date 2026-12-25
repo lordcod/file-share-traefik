@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SwimTab · Live Info</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f6fa;color:#193044;font:15px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:36px auto;padding:0 20px 36px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:24px}
+.brand{font-size:21px;font-weight:750;letter-spacing:-.03em}.brand span{color:#59768b;font-weight:500;font-size:15px}
+h1{font-size:26px;margin:0 0 6px;letter-spacing:-.025em}h2{font-size:17px;margin:0 0 12px}
+p{margin:6px 0 12px}.muted{color:#5d7283;font-size:13px}.card{background:white;border:1px solid #dce5ed;border-radius:12px;padding:20px;margin-top:12px}
+label{display:block;font-size:13px;font-weight:650;margin:12px 0 6px}input,select,button{font:inherit;border:1px solid #c5d5e0;border-radius:7px;min-height:42px}
+input,select{width:100%;padding:8px 11px;background:white;color:inherit}button{padding:8px 15px;background:white;color:#14628f;cursor:pointer;font-weight:650;white-space:nowrap}
+button.primary{background:#166a9d;border-color:#166a9d;color:white}button:disabled,input:disabled,select:disabled{opacity:.55;cursor:default}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #237cb4;outline-offset:2px}.row{display:flex;gap:8px;align-items:center}.row input{flex:1;min-width:0}
+a{color:#14628f}code{font:13px ui-monospace,monospace;overflow-wrap:anywhere}.meet{margin-top:12px;border-top:1px solid #e1e9ee;padding-top:12px}
+#meetName{font-weight:650}.status{display:grid;grid-template-columns:1fr auto;gap:8px;align-items:start}.status strong{font-size:16px}
+#phase{font-size:12px;font-weight:650;background:#e8f0f7;color:#41647c;padding:4px 8px;border-radius:5px}
+#error{color:#a33630;background:#fff0ee;border:1px solid #f1d6d2;padding:10px;border-radius:6px;white-space:pre-wrap}
+.actions{margin-top:14px;display:flex;gap:8px;flex-wrap:wrap}.actions .primary{flex:1}
+[hidden]{display:none!important}@media(max-width:500px){main{margin:20px auto;padding:0 12px 24px}.card{padding:15px}.row{flex-wrap:wrap}.row input{flex-basis:100%}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand">SwimTab <span> / Live Info</span></div><button id="exit" type="button">Выход</button></header>
+<h1>Публикация «Мой старт»</h1>
+<p class="muted">Передача данных из открытого соревнования в Splash Meet Manager.</p>
+<section class="card">
+<h2>1. Источник</h2>
+<label for="source">Адрес Live Info</label>
+<div class="row"><input id="source" type="url" autocomplete="off" spellcheck="false"><button id="detect" type="button">Обнаружить</button></div>
+<div class="meet" id="meet" hidden><div id="meetName"></div><div class="muted" id="meetMeta"></div></div>
+</section>
+<section class="card">
+<h2>2. Публикация</h2>
+<p class="muted" id="matchHint">Сначала обнаружьте соревнование.</p>
+<label for="search">Поиск по каталогу</label>
+<input id="search" placeholder="Название или ID публикации" autocomplete="off">
+<label for="publication">Публикация SwimTab</label>
+<select id="publication"><option value="">Выберите соревнование</option></select>
+<p class="muted">ID публикации: <code id="selectedId">—</code></p>
+<p class="muted">Откройте <a href="https://panel.swimtab.ru" target="_blank" rel="noopener noreferrer">панель SwimTab</a>, выберите эту публикацию → «Мой старт» → Live Info. Создайте ключ для обнаруженного названия соревнования.</p>
+<label for="token">Ключ Live Info</label>
+<input id="token" type="password" autocomplete="new-password" spellcheck="false" placeholder="Ключ из панели">
+<div class="actions"><button id="start" type="button" class="primary">Запустить синхронизацию</button><button id="stop" type="button">Остановить</button></div>
+</section>
+<section class="card status" aria-live="polite">
+<div><strong>Состояние</strong><p id="message"></p><div class="muted" id="success"></div><p class="muted">Закрытие вкладки не останавливает агент. Для завершения работы используйте «Выход».</p></div><span id="phase">—</span>
+</section>
+<p id="error" role="alert" hidden></p>
+</main>
+<script nonce="__CSRF__">
+"use strict";
+const csrf="__CSRF__";
+const $=id=>document.getElementById(id);
+let state=null, selected="", catalogKey="", initialized=false, busy=false, exited=false, refreshing=false, actionVersion=0;
+const active=s=>["running","retry","stopping"].includes(s.Phase);
+const phaseText={idle:"Не запущен",detecting:"Поиск",ready:"Готов",running:"Работает",retry:"Повтор",stopping:"Остановка"};
+function error(message){$("error").hidden=!message;$("error").textContent=message||""}
+function controls(){
+  if(!state)return;
+  const locked=active(state)||state.Phase==="detecting"||busy||exited;
+  $("source").disabled=locked;$("detect").disabled=locked;
+  $("search").disabled=locked||!state.Catalog?.length;
+  $("publication").disabled=locked||!state.Catalog?.length;
+  $("token").disabled=locked;
+  $("start").disabled=locked||!selected||!$("token").value.trim()||$("source").value.trim()!==state.Source;
+  $("stop").disabled=!active(state)||state.Phase==="stopping"||busy||exited;
+  $("exit").disabled=busy||exited;
+  $("selectedId").textContent=selected||"—";
+}
+function options(){
+  if(!state)return;
+  const query=$("search").value.trim().toLocaleLowerCase("ru");
+  const list=state.Catalog||[];
+  const matches=new Set(state.Matches||[]);
+  const filtered=list.filter(e=>e.ID===selected||!query||(e.Title+" "+e.ID).toLocaleLowerCase("ru").includes(query));
+  filtered.sort((a,b)=>Number(matches.has(b.ID))-Number(matches.has(a.ID))||b.Year-a.Year||a.Title.localeCompare(b.Title,"ru"));
+  $("publication").replaceChildren(new Option("Выберите соревнование",""));
+  for(const entry of filtered) $("publication").append(new Option((matches.has(entry.ID)?"Совпадение · ":"")+entry.Title+" · "+entry.ID,entry.ID));
+  $("publication").value=selected;
+}
+function render(next){
+  const was=state;
+  state=next;
+  if(!initialized){$("source").value=next.Source;initialized=true}
+  if(next.Phase==="detecting"||(!next.Meet&&was?.Meet)) {$("token").value="";selected="";$("search").value=""}
+  const key=JSON.stringify([next.Source,next.Meet,next.Catalog,next.Matches]);
+  if(key!==catalogKey||(!active(next)&&was?.Phase==="detecting")){
+    catalogKey=key;selected=next.Selected||"";options();
+  }
+  if(active(next)&&next.Selected!==selected){selected=next.Selected;options()}
+  $("meet").hidden=!next.Meet;
+  $("meetName").textContent=next.Meet?.Name||"";
+  $("meetMeta").textContent=[next.Meet?.City,...(next.Meet?.Dates||[])].filter(Boolean).join(" · ");
+  const count=next.Matches?.length||0;
+  $("matchHint").textContent=!next.Catalog?.length?"Сначала обнаружьте соревнование и загрузите каталог.":count===1?"Найдено одно совпадение. Проверьте выбранную публикацию.":count>1?"Найдено несколько совпадений. Выберите нужную публикацию.":"Точного совпадения нет. Выберите публикацию вручную.";
+  $("phase").textContent=phaseText[next.Phase]||next.Phase;
+  $("message").textContent=next.Message;
+  $("success").textContent=next.LastSuccess?"Последняя успешная передача: "+new Date(next.LastSuccess).toLocaleString("ru-RU")+" · отправлено снимков: "+next.Sent+" · версия: "+next.Revision:"Успешных передач пока нет.";
+  controls();
+}
+async function request(path,body){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify(body),cache:"no-store"});
+  const data=await r.json();if(!r.ok)throw Error(data.error||"Не удалось выполнить действие.");return data;
+}
+async function refresh(){
+  if(exited||busy||refreshing)return;
+  refreshing=true;const version=actionVersion;
+  try {const r=await fetch("/state",{cache:"no-store"});if(!r.ok)throw Error();const next=await r.json();if(!busy&&!exited&&version===actionVersion)render(next)}
+  catch {if(!busy&&!exited&&version===actionVersion)error("Нет связи с локальным агентом.")}
+  finally {refreshing=false}
+}
+async function action(path,body){
+  if(busy||exited)return;
+  busy=true;actionVersion++;error("");controls();
+  try{
+    const next=await request(path,body);
+    if(path==="/exit"){exited=true;$("message").textContent="Агент завершил работу. Вкладку можно закрыть.";return}
+    if(path==="/detect")$("source").value=next.Source;
+    render(next);
+  }catch(e){error(e.message||"Не удалось выполнить действие.")}
+  finally{busy=false;controls();if(!exited)await refresh()}
+}
+$("detect").addEventListener("click",()=>{$("token").value="";selected="";$("search").value="";catalogKey="";action("/detect",{Source:$("source").value})});
+$("search").addEventListener("input",options);
+$("publication").addEventListener("change",()=>{selected=$("publication").value;$("token").value="";controls()});
+$("source").addEventListener("input",()=>{$("token").value="";controls()});
+$("token").addEventListener("input",controls);
+$("start").addEventListener("click",()=>{const token=$("token").value;$("token").value="";action("/start",{PublicationID:selected,Token:token})});
+$("stop").addEventListener("click",()=>action("/stop",{}));
+$("exit").addEventListener("click",()=>action("/exit",{}));
+refresh();setInterval(refresh,1500);
+</script>
+</body>
+</html>

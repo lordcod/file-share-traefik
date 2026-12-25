@@ -74,3 +74,23 @@ jobs:
           done
           npm run smoke:athlete-panel
           node tests/athlete-live-panel-smoke.mjs
+
+  syncagent:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: syncagent
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Build Windows executable
+        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '-s -w -H windowsgui' -o SwimTab-Sync.exe .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwimTab-Sync-windows-amd64
+          path: syncagent/SwimTab-Sync.exe
