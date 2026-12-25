@@ -128,7 +128,7 @@ begin
   // user intentionally left autostart off. Fresh first install defaults on.
   Result := (GetPreviousData('InstalledBySwimTabSetup', '') <> '1') and
     (not FileExists(ExpandConstant('{localappdata}\SwimTab\LiveInfo\pairing.bin'))) and
-    (not FileExists(InstallExePath()));
+    (not FileExists(AddBackslash(WizardDirValue()) + '{#AppExe}'));
 end;
 
 function HasExplicitTaskList(): Boolean;

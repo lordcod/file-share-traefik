@@ -174,8 +174,12 @@ jobs:
             }
           }
           function Invoke-Silent([string]$program, [string[]]$options) {
-            $process = Start-Process -FilePath $program -ArgumentList $options -Wait -PassThru
-            if ($process.ExitCode -ne 0) { throw "$program exited with $($process.ExitCode)" }
+            $log = Join-Path $env:RUNNER_TEMP ("swimtab-setup-" + [guid]::NewGuid().ToString() + ".log")
+            $process = Start-Process -FilePath $program -ArgumentList ($options + @('/LOG="' + $log + '"')) -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 100 | Write-Host }
+              throw "$program exited with $($process.ExitCode)"
+            }
             Assert-Not-Running
           }
           function Assert-Shortcut([string]$path) {
