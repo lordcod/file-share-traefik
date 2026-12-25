@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -121,7 +124,7 @@ func TestResumeRetriesAndRejectsChangedIdentity(t *testing.T) {
 			return MeetIdentity{}, errors.New("offline")
 		}
 		actual := p.Identity
-		actual.Fingerprint = "changed"
+		actual.Dates = []string{"2026-12-27"}
 		return actual, nil
 	}, func(context.Context, string, string, map[string]json.RawMessage) (sendReceipt, error) {
 		sends.Add(1)
@@ -129,9 +132,84 @@ func TestResumeRetriesAndRejectsChangedIdentity(t *testing.T) {
 	})
 	a, _ := newAgent(defaultSource, deps, nil)
 	a.resumeSaved()
-	waitFor(t, func() bool { return a.snapshot().Phase == "failed" && !a.snapshot().ResumeEnabled })
-	if attempts.Load() < 2 || sends.Load() != 0 || store.p.Resume {
-		t.Fatal("unsafe mismatch resume")
+	waitFor(t, func() bool {
+		s := a.snapshot()
+		return s.Phase == "failed" && s.ResumeEnabled && !s.SourceVerified
+	})
+	if attempts.Load() < 2 || sends.Load() != 0 || !store.p.Resume || store.p.PublicationID != p.PublicationID {
+		t.Fatal("meet switch must stop sends but retain the originally armed publication only")
+	}
+}
+
+func TestSavedLegacyPairingIgnoresOldAnchorAndFingerprint(t *testing.T) {
+	previous := savedFixture() // Format persisted by older releases.
+	if !previous.valid() {
+		t.Fatal("existing saved connection became invalid")
+	}
+	actual := previous.Identity
+	actual.Anchor = "new-session-identifier"
+	actual.Fingerprint = "new-fingerprint"
+	actual.Dates = []string{"2026-12-24", "2026-12-25", "2026-12-26"}
+	if !identityEqual(previous.Identity, actual) || !expectedMatches(previous.Identity, actual) {
+		t.Fatal("legacy pairing must follow general meet identity, not internal session markers")
+	}
+	store := &fakePairStore{p: &previous}
+	loaded, err := store.Load()
+	if err != nil || loaded == nil || !loaded.valid() || !identityEqual(loaded.Identity, actual) {
+		t.Fatalf("legacy pairing no longer reusable: %v", err)
+	}
+	newPair := previous
+	newPair.Identity.Anchor = ""
+	newPair.Identity.Fingerprint = ""
+	if !newPair.valid() {
+		t.Fatal("new pairing should not require deprecated session anchor/hash")
+	}
+	newPair.Identity.Dates = nil
+	if newPair.valid() {
+		t.Fatal("saved pairing without dates must not enable an unverified resume")
+	}
+}
+
+func TestConfigStoreLoadsLegacySavedJSONAndAnchorlessPairing(t *testing.T) {
+	const prefix = "test-sealed:"
+	protect := func(plain []byte) ([]byte, error) {
+		return append([]byte(prefix), plain...), nil
+	}
+	unprotect := func(sealed []byte) ([]byte, error) {
+		if !bytes.HasPrefix(sealed, []byte(prefix)) {
+			return nil, errors.New("not sealed")
+		}
+		return append([]byte(nil), sealed[len(prefix):]...), nil
+	}
+	store := configStore{path: filepath.Join(t.TempDir(), "legacy-pairing.bin"), protect: protect, unprotect: unprotect}
+	legacy := savedFixture()
+	legacyJSON, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulates encrypted bytes from an older release without writing to
+	// the user's real DPAPI store or touching the registry.
+	sealed, _ := protect(legacyJSON)
+	if err := os.WriteFile(store.path, sealed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load()
+	if err != nil || loaded == nil || loaded.Identity.Anchor != legacy.Identity.Anchor ||
+		loaded.Identity.Fingerprint != legacy.Identity.Fingerprint || loaded.Token != legacy.Token {
+		t.Fatalf("legacy config failed to load unchanged: %v", err)
+	}
+	current := legacy
+	current.Identity.Anchor = ""
+	current.Identity.Fingerprint = ""
+	current.Identity.Dates = []string{"2026-12-25", "2026-12-26"}
+	modern := configStore{path: filepath.Join(t.TempDir(), "current-pairing.bin"), protect: protect, unprotect: unprotect}
+	if err := modern.Save(current); err != nil {
+		t.Fatalf("anchorless configuration must save: %v", err)
+	}
+	updated, err := modern.Load()
+	if err != nil || updated == nil || !identityEqual(updated.Identity, current.Identity) ||
+		updated.Identity.Anchor != "" || updated.Identity.Fingerprint != "" {
+		t.Fatalf("new general-identity config failed roundtrip: %v", err)
 	}
 }
 func TestResumeSameIdentityAndHeartbeatRevocation(t *testing.T) {

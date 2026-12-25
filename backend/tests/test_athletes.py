@@ -28,6 +28,14 @@ def sample_catalog(publication_id='2026/GNP/01'):
     }]}
 
 
+def update_synthetic_catalog_dates(root, dates):
+    """Only update this test's tmp_path catalogue; never public competition data."""
+    catalog_path = root.parent / 'catalog.json'
+    catalog = json.loads(catalog_path.read_text(encoding='utf-8'))
+    catalog['competitions'][0]['sessionDates'] = dates
+    catalog_path.write_text(json.dumps(catalog), encoding='utf-8')
+
+
 @pytest.fixture
 def prepared(tmp_path, monkeypatch):
     monkeypatch.setenv('FTP_USER', 'admin')
@@ -609,6 +617,211 @@ def test_live_connect_end_to_end_synthetic_sync_reuse_and_refresh(prepared):
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
 
 
+def test_live_general_identity_allows_session_and_programme_changes(prepared):
+    """Sessions, first date, programme and heats do not define meet identity."""
+    from backend.app import live_identity
+    from backend.db import closing_db
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, folder = prepared
+    update_synthetic_catalog_dates(root, [
+        '2026-12-27', '2026-12-28', '2026-12-29', '2026-12-30', '2026-12-31'])
+    resources = sample_resources()
+    resources['/globals']['number'] = '42'
+    target = {'publication_id': '2026/GNP/01'}
+    token = client.post('/api/athletes/live/token',
+                        json={**target, 'expected_name': resources['/globals']['name']}).json()['token']
+    auth = {'Authorization': 'Bearer ' + token}
+    sync_url = '/api/athletes/live/sync'
+    first = client.post(sync_url, json={**target, 'resources': resources}, headers=auth)
+    assert first.status_code == 200, first.text
+    original_identity = live_identity(resources)
+    assert original_identity.startswith('v2:')
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        bound = conn.execute('''SELECT identity_hash,identity_number,identity_dates
+            FROM athlete_live_tokens WHERE publication_id=?''', (target['publication_id'],)).fetchone()
+        assert tuple(bound) == (original_identity, '42', json.dumps(['2026-12-27', '2026-12-28']))
+
+    # Realistic programme edit: first session ID and date, programme number,
+    # heat ID and result's heat reference all change simultaneously.
+    resources['/globals']['sessions'][0]['date'] = '2026-12-29'
+    resources['/events/bysession']['sessions'][0].update(id='888', date='2026-12-29')
+    resources['/events']['9001']['number'] = 68
+    resources['/entries/68'] = resources.pop('/entries/1')
+    resources['/events']['9001']['heats'][0]['id'] = '555'
+    resources['/events/bysession']['sessions'][0]['events'][0]['heats'][0]['id'] = '555'
+    heat = resources.pop('/heats/byid/101')
+    heat['id'] = '555'
+    resources['/heats/byid/555'] = heat
+    for group in resources['/results/9001']['agegroups']:
+        for result in group['results']:
+            result['heatid'] = '555'
+    assert live_identity(resources) == original_identity
+    changed = client.post(sync_url, json={**target, 'resources': resources}, headers=auth)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()['changed'] and changed.json()['revision'] != first.json()['revision']
+    public = json.loads((folder / 'athletes.json').read_bytes())['snapshot']
+    assert any(session['id'] == '888' for session in public['sessions'])
+    assert any(event['num'] == 68 for event in public['events'])
+    assert any(start['heatId'] == '555' for start in public['starts'])
+    with closing_db(root.parent / 'panel.sqlite3') as conn:
+        assert tuple(conn.execute('''SELECT identity_hash,identity_number,identity_dates
+            FROM athlete_live_tokens WHERE publication_id=?''', (target['publication_id'],)).fetchone()) == (
+                original_identity, '42', json.dumps(['2026-12-28', '2026-12-29']))
+
+    # Even all dates may move, but only when the previously confirmed nonempty
+    # meet number remains identical and the catalogue accepts the new dates.
+    resources['/globals']['sessions'][0]['date'] = '2026-12-30'
+    resources['/globals']['sessions'][1]['date'] = '2026-12-31'
+    resources['/events/bysession']['sessions'][0]['date'] = '2026-12-30'
+    resources['/events/bysession']['sessions'][1]['date'] = '2026-12-31'
+    shifted = client.post(sync_url, json={**target, 'resources': resources}, headers=auth)
+    assert shifted.status_code == 200, shifted.text
+    assert shifted.json()['changed']
+
+    last_good = (folder / 'athletes.json').read_bytes()
+    resources['/globals']['number'] = '43'
+    mismatch = client.post(sync_url, json={**target, 'resources': resources}, headers=auth)
+    assert mismatch.status_code == 409
+    assert (folder / 'athletes.json').read_bytes() == last_good
+    resources['/globals']['number'] = '42'
+    resources['/globals']['city'] = 'Другой город'
+    mismatch = client.post(sync_url, json={**target, 'resources': resources}, headers=auth)
+    assert mismatch.status_code == 409
+    assert (folder / 'athletes.json').read_bytes() == last_good
+    assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+
+
+def test_live_general_identity_requires_date_continuity_without_meet_number(prepared):
+    """Matching name/city alone never switches to disjoint dates silently."""
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, folder = prepared
+    update_synthetic_catalog_dates(root, [
+        '2026-12-27', '2026-12-28', '2026-12-29', '2026-12-30'])
+    source = sample_resources()  # No optional meet number.
+    target = {'publication_id': '2026/GNP/01'}
+    token = client.post('/api/athletes/live/token',
+                        json={**target, 'expected_name': source['/globals']['name']}).json()['token']
+    auth = {'Authorization': 'Bearer ' + token}
+    sync_url = '/api/athletes/live/sync'
+    assert client.post(sync_url, json={**target, 'resources': source}, headers=auth).status_code == 200
+    previous = (folder / 'athletes.json').read_bytes()
+    # Both new dates match the catalogue/year, but neither overlaps the last
+    # verified source and there is no nonempty meet number to distinguish it.
+    for i, new_date in enumerate(('2026-12-29', '2026-12-30')):
+        source['/globals']['sessions'][i]['date'] = new_date
+        source['/events/bysession']['sessions'][i]['date'] = new_date
+    rejected = client.post(sync_url, json={**target, 'resources': source}, headers=auth)
+    assert rejected.status_code == 409
+    assert (folder / 'athletes.json').read_bytes() == previous
+    # Keeping one old known date permits editing the other session's date/ID.
+    source['/globals']['sessions'][1]['date'] = '2026-12-28'
+    source['/events/bysession']['sessions'][1]['date'] = '2026-12-28'
+    source['/events/bysession']['sessions'][0]['id'] = '999'
+    updated = client.post(sync_url, json={**target, 'resources': source}, headers=auth)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()['changed']
+
+
+def test_live_legacy_identity_migrates_from_published_snapshot(prepared):
+    """Retain the original token when the *old* ID/date were edited later."""
+    from backend.app import legacy_live_identity, live_identity
+    from backend.db import closing_db, init_db, write_transaction
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, folder = prepared
+    update_synthetic_catalog_dates(root, ['2026-12-27', '2026-12-28', '2026-12-29'])
+    source = sample_resources()
+    source['/globals']['number'] = '42'
+    target = {'publication_id': '2026/GNP/01'}
+    token = client.post('/api/athletes/live/token',
+                        json={**target, 'expected_name': source['/globals']['name']}).json()['token']
+    auth = {'Authorization': 'Bearer ' + token}
+    sync_url = '/api/athletes/live/sync'
+    assert client.post(sync_url, json={**target, 'resources': source}, headers=auth).status_code == 200
+    old_hash = legacy_live_identity(source)
+    previous = (folder / 'athletes.json').read_bytes()
+    db_path = root.parent / 'panel.sqlite3'
+    # Simulate the original table layout from an installed legacy server.
+    with closing_db(db_path) as conn, write_transaction(conn):
+        conn.execute('DROP TABLE athlete_live_tokens')
+        conn.execute('''CREATE TABLE athlete_live_tokens (
+            publication_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+            expected_name TEXT NOT NULL, identity_hash TEXT,
+            created_at TEXT NOT NULL, last_seen_at TEXT)''')
+        conn.execute('''INSERT INTO athlete_live_tokens
+            (publication_id,token_hash,expected_name,identity_hash,created_at,last_seen_at)
+            VALUES(?,?,?,?,?,?)''', (target['publication_id'], hashlib.sha256(token.encode()).hexdigest(),
+                                      source['/globals']['name'], old_hash, '2026-12-25T10:00:00Z',
+                                      '2026-12-25T11:00:00Z'))
+    init_db(db_path)
+    with closing_db(db_path) as conn:
+        existing = conn.execute('SELECT * FROM athlete_live_tokens').fetchone()
+        assert existing['identity_hash'] == old_hash
+        assert existing['identity_number'] == ''
+        assert existing['identity_dates'] == '[]'
+    # Old earliest date and first group ID differ from the current source:
+    # the exact legacy hash no longer matches. The previously published model
+    # is the only permitted migration proof (number 42 matches old hash).
+    source['/globals']['sessions'][0]['date'] = '2026-12-29'
+    source['/events/bysession']['sessions'][0]['date'] = '2026-12-29'
+    source['/events/bysession']['sessions'][0]['id'] = '992'
+    assert legacy_live_identity(source) != old_hash
+    migrated = client.post(sync_url, json={**target, 'resources': source}, headers=auth)
+    assert migrated.status_code == 200, migrated.text
+    assert migrated.json()['changed']
+    assert (folder / 'athletes.json').read_bytes() != previous
+    with closing_db(db_path) as conn:
+        bound = conn.execute('''SELECT token_hash,identity_hash,identity_number,identity_dates
+            FROM athlete_live_tokens WHERE publication_id=?''', (target['publication_id'],)).fetchone()
+        assert tuple(bound) == (
+            hashlib.sha256(token.encode()).hexdigest(), live_identity(source), '42',
+            json.dumps(['2026-12-28', '2026-12-29']))
+    assert client.post('/api/athletes/live/heartbeat', json=target, headers=auth).status_code == 200
+    assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
+
+
+def test_live_legacy_identity_requires_cryptographic_proof(prepared):
+    """No fallback that blindly trusts the same name/city and catalogue dates."""
+    from backend.app import legacy_live_identity
+    from backend.db import closing_db, write_transaction
+    from backend.tests.test_live_info import sample_resources
+
+    client, root, folder = prepared
+    update_synthetic_catalog_dates(root, ['2026-12-27', '2026-12-28', '2026-12-29'])
+    source = sample_resources()
+    source['/globals']['number'] = '42'
+    target = {'publication_id': '2026/GNP/01'}
+    token = client.post('/api/athletes/live/token',
+                        json={**target, 'expected_name': source['/globals']['name']}).json()['token']
+    auth = {'Authorization': 'Bearer ' + token}
+    sync_url = '/api/athletes/live/sync'
+    # A legacy token with no published snapshot is accepted only when the
+    # source itself still matches the exact legacy hash.
+    original_hash = legacy_live_identity(source)
+    with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+        conn.execute('UPDATE athlete_live_tokens SET identity_hash=?',
+                     (original_hash,))  # Not yet published.
+    current = client.post(sync_url, json={**target, 'resources': source}, headers=auth)
+    assert current.status_code == 200, current.text
+    assert (folder / 'athletes.json').exists()
+
+    # Force a different legacy bind with another optional number, then move
+    # all schedule IDs; a same-name/same-city snapshot is not sufficient proof.
+    wrong = json.loads(json.dumps(source))
+    wrong['/globals']['number'] = '777'
+    wrong_hash = legacy_live_identity(wrong)
+    with closing_db(root.parent / 'panel.sqlite3') as conn, write_transaction(conn):
+        conn.execute("UPDATE athlete_live_tokens SET identity_hash=?,identity_dates='[]',identity_number=''",
+                     (wrong_hash,))
+    source['/events/bysession']['sessions'][0]['id'] = '999'
+    previous = (folder / 'athletes.json').read_bytes()
+    rejected = client.post(sync_url, json={**target, 'resources': source}, headers=auth)
+    assert rejected.status_code == 409
+    assert (folder / 'athletes.json').read_bytes() == previous
+
+
 def test_live_connect_stale_reuse_and_explicit_replacement(prepared):
     from backend.db import closing_db, write_transaction
 
@@ -834,7 +1047,7 @@ def test_live_token_identity_revoke_and_equal_sources(prepared):
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
 
 
-def test_live_conflicting_heat_error_preserves_last_good_publication(prepared, monkeypatch):
+def test_live_ambiguous_heat_is_published_unassigned_not_http_422(prepared, monkeypatch):
     from backend.tests.test_live_info import add_conflicting_heat, sample_resources
     client, _, folder = prepared
     publication_id = '2026/GNP/01'
@@ -860,22 +1073,38 @@ def test_live_conflicting_heat_error_preserves_last_good_publication(prepared, m
     monkeypatch.setattr('backend.app.utc_now', lambda: '2026-12-26T00:00:00Z')
     add_conflicting_heat(resources)
     resources['/heats/byid/103']['entries'][0]['nametext'] = 'PRIVATE_ATHLETE_NAME'
-    rejected = client.post(sync_url, json=body, headers=auth)
-    assert rejected.status_code == 422
-    assert rejected.json() == {
-        'detail': 'Live Info содержит противоречивое распределение по заплывам.',
-        'errors': [{'field': 'resources', 'code': 'conflicting_heat_assignment', 'event': 68}],
-    }
-    assert rejected.headers['cache-control'] == 'no-store'
-    assert (folder / 'athletes.json').read_bytes() == published
+    # The existing result 500 explicitly names heat 101 and remains reliable
+    # even when an older duplicate entry appears in heat 103. Start 700 has
+    # only contradictory heat *entries* and no authoritative result heat.
+    resources['/entries/68']['entries'].append({'id': '700', 'athleteid': '2', 'clubid': '31'})
+    resources['/heats/byid/101']['entries'].append({'id': '700', 'athleteid': '2', 'lane': 5})
+    resources['/heats/byid/103']['entries'].append({'id': '700', 'athleteid': '2', 'lane': 3})
+    ambiguous = client.post(sync_url, json=body, headers=auth)
+    assert ambiguous.status_code == 200, ambiguous.text
+    assert ambiguous.json()['changed']
+    assert ambiguous.headers['cache-control'] == 'no-store'
+    assert (folder / 'athletes.json').read_bytes() != published
+    public = json.loads((folder / 'athletes.json').read_bytes())
+    starts = [s for s in public['snapshot']['starts'] if s['resultId'] == '500']
+    assert len(starts) == 1
+    assert starts[0]['heatId'] == '101' and starts[0]['lane'] == 3
+    assert starts[0]['result'] == '30.03'
+    unsure = [s for s in public['snapshot']['starts']
+              if s['resultId'] is None and s['eventId'] == '9001']
+    assert len(unsure) == 1
+    assert unsure[0]['heatId'] is None and unsure[0]['lane'] is None
+    assert b'PRIVATE_ATHLETE_NAME' not in (folder / 'athletes.json').read_bytes()
     assert (folder / 'athletes.html').read_bytes() == html
-    assert client.get(status_url).json() == previous_status
+    updated_status = client.get(status_url).json()
+    assert updated_status['live_bound'] and updated_status['source'] == 'live-info'
+    assert updated_status['live_last_seen_at'] == '2026-12-26T00:00:00Z'
+    assert updated_status['revision'] != previous_status['revision']
     assert (folder / 'index.html').read_text(encoding='utf-8') == 'Original SPLASH content'
 
     # Once the source is consistent again, a WDR without a heat may be published.
     resources['/heats/byid/103']['entries'].clear()
-    resources['/entries/68']['entries'].append({'id': '700', 'athleteid': '2', 'clubid': '31',
-                                                 'status': '6', 'heatid': '0', 'lane': 0})
+    resources['/heats/byid/101']['entries'].pop()
+    resources['/entries/68']['entries'][-1].update(status='6', heatid='0', lane=0)
     recovered = client.post(sync_url, json=body, headers=auth)
     assert recovered.status_code == 200, recovered.text
     assert recovered.json()['changed']

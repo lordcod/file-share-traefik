@@ -25,7 +25,7 @@ from backend.db import allocate_id, database_path, sync_root_account, closing_db
 from backend.models import MAX_ID, AccessCheck, Login, PasswordReset, RuleCreate, RulePatch, UserCreate, UserPatch
 from backend.errors import PolicyValidationError, policy_response, response_error, validation_response
 from backend.athlete_pages import build_html, decode_request, parse_lenex, publication_location, write_page
-from backend.athlete_pages.live_info import ConflictingHeatAssignment, normalize_live_info
+from backend.athlete_pages.live_info import normalize_live_info
 from backend.athlete_pages.reviews import ReviewStore
 from backend.athlete_pages.storage import publish_snapshot, read_publication
 from backend.athlete_pages.standings import optional_tables
@@ -133,14 +133,31 @@ def normalized_meet_name(value):
 
 
 def live_identity(resources):
-    """Stable source identity, not a hash of mutable entries or results.
+    """Stable general identity; sessions, dates, programme and heats can change.
 
-    A change of name, number, city or first session/date needs re-pairing.
-    Session ID strengthens identity on builds exposing it in /events/bysession.
+    The optional meet number is pinned separately in the token record so a
+    source that does not supply it can still be checked by name/city. Whenever
+    both the old and new sources supply it, the numbers must match.
     """
     g = resources.get('/globals')
     if not isinstance(g, dict) or not normalized_meet_name(g.get('name')):
         raise ValueError('Live Info не содержит названия соревнования.')
+    return 'v2:' + digest(json.dumps(
+        [normalized_meet_name(g.get('name')), normalized_meet_name(g.get('city'))],
+        ensure_ascii=False, separators=(',', ':')))
+
+
+def live_meet_number(resources):
+    return normalized_meet_name(resources['/globals'].get('number'))
+
+
+def legacy_live_identity(resources):
+    """The exact hash formula used before stable identity; never rewrite it.
+
+    Required only to prove that an existing legacy bound key still belongs to
+    the same source while migrating to the general, session-independent hash.
+    """
+    g = resources['/globals']
     sessions = g.get('sessions')
     if not isinstance(sessions, list) or not sessions:
         raise ValueError('Live Info не содержит сессий.')
@@ -151,6 +168,95 @@ def live_identity(resources):
     identity = [normalized_meet_name(g.get('name')), normalized_meet_name(g.get('city')),
                 str(g.get('number') or ''), dates[0], str(first_group.get('id') or '')]
     return digest(json.dumps(identity, ensure_ascii=False, separators=(',', ':')))
+
+
+def legacy_live_identity_from_publication(public_root, publication_id, resources, previous_hash):
+    """Prove an old bind against the last *published* Live Info snapshot.
+
+    Old hashes included the earliest date and first session ID. Both may have
+    changed in the current Live Info, so reconstruct the old hash from the
+    actual snapshot previously published under this token. Never migrate from
+    an unrelated LENEX snapshot, a name-only guess or malformed public data.
+    The optional number cannot be recovered from the public model, so use the
+    current number alone. Never guess a different historical number.
+    """
+    try:
+        stored = read_publication(public_root, publication_id)
+        if not stored or stored.get('source') != 'live-info':
+            return False
+        snapshot = stored['snapshot']
+        encoded = json.dumps(snapshot, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+        expected_revision = hashlib.sha256(b'live-info\0' + encoded).hexdigest()
+        if not hmac.compare_digest(stored['revision'], expected_revision):
+            return False
+        meet, sessions = snapshot['meet'], snapshot['sessions']
+        general = resources['/globals']
+        old_name, old_city = normalized_meet_name(meet['name']), normalized_meet_name(meet.get('city'))
+        if not old_name or old_name != normalized_meet_name(general.get('name')) or old_city != normalized_meet_name(general.get('city')):
+            return False
+        if not isinstance(sessions, list) or not sessions:
+            return False
+        earliest = min(date.fromisoformat(session['date']).isoformat() for session in sessions)
+        # Some older Live Info builds omitted /events/bysession; in that case
+        # the historical first group was ''. Otherwise use the original
+        # earliest group, *not* the newly edited sessions from the source.
+        original_first = min(sessions, key=lambda s: (s['date'], int(s['num'])))
+        previous_session_ids = {str(original_first.get('id') or ''), ''}
+        number = str(general.get('number') or '')
+        for session_id in previous_session_ids:
+            parts = [old_name, old_city, number, earliest, session_id]
+            candidate = digest(json.dumps(parts, ensure_ascii=False, separators=(',', ':')))
+            if hmac.compare_digest(candidate, previous_hash):
+                return True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return False
+    return False
+
+
+def published_live_dates(public_root, publication_id):
+    """Verified previous Live Info dates, only for upgrading old token rows."""
+    try:
+        stored = read_publication(public_root, publication_id)
+        if not stored or stored.get('source') != 'live-info':
+            return set()
+        snapshot = stored['snapshot']
+        encoded = json.dumps(snapshot, ensure_ascii=False, separators=(',', ':'), sort_keys=True).encode('utf-8')
+        expected = hashlib.sha256(b'live-info\0' + encoded).hexdigest()
+        if not hmac.compare_digest(stored['revision'], expected):
+            return set()
+        return {date.fromisoformat(session['date']).isoformat() for session in snapshot['sessions']}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return set()
+
+
+def verified_live_identity(token, resources, stable_hash, meet_number, current_dates, public_root, publication_id):
+    """Authorize a same-meet update without treating schedule changes as re-pairing."""
+    bound = token['identity_hash']
+    if not bound:
+        return
+    number_proven = False
+    if bound == stable_hash:
+        pinned_number = token['identity_number']
+        if pinned_number and meet_number and pinned_number != meet_number:
+            error(409, 'Номер соревнования изменился. Нужна повторная привязка.')
+        number_proven = bool(pinned_number and meet_number and pinned_number == meet_number)
+    elif re.fullmatch(r'[0-9a-f]{64}', bound):
+        # Legacy hashes are unversioned. A matching old hash or a
+        # cryptographically reconstructed published snapshot proves identity.
+        if (not hmac.compare_digest(bound, legacy_live_identity(resources))
+                and not legacy_live_identity_from_publication(public_root, publication_id, resources, bound)):
+            error(409, 'Идентификатор соревнования изменился. Нужна повторная привязка.')
+        number_proven = bool(meet_number)  # Its original value is part of the proven old hash.
+    else:
+        error(409, 'Идентификатор соревнования изменился. Нужна повторная привязка.')
+    # A name+city can be reused by an annual series. A disjoint set of dates
+    # therefore requires the same nonempty meet number. Otherwise require
+    # continuity with the last published sessions as well as catalogue overlap.
+    previous_dates = set(json.loads(token['identity_dates']))
+    if not previous_dates:
+        previous_dates = published_live_dates(public_root, publication_id)
+    if previous_dates and previous_dates.isdisjoint(current_dates) and not number_proven:
+        error(409, 'Даты полностью изменились. Для перепривязки проверьте соревнование в панели.')
 
 
 def digest(value):
@@ -488,7 +594,8 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
         token = secrets.token_urlsafe(32)
         conn.execute('''INSERT INTO athlete_live_tokens(publication_id,token_hash,expected_name,identity_hash,created_at)
             VALUES(?,?,?,NULL,?) ON CONFLICT(publication_id) DO UPDATE SET token_hash=excluded.token_hash,
-            expected_name=excluded.expected_name,identity_hash=NULL,created_at=excluded.created_at,last_seen_at=NULL''',
+            expected_name=excluded.expected_name,identity_hash=NULL,identity_number='',
+            identity_dates='[]',created_at=excluded.created_at,last_seen_at=NULL''',
                      (publication_id, digest(token), name, utc_now()))
         conn.execute('DELETE FROM athlete_live_connect_tickets WHERE publication_id=?', (publication_id,))
         return token
@@ -648,29 +755,32 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
         publication = selected_publication(payload.publication_id)
         try:
             identity = live_identity(payload.resources)
+            meet_number = live_meet_number(payload.resources)
             if normalized_meet_name(payload.resources['/globals']['name']) != normalized_meet_name(token['expected_name']):
                 error(409, 'Открыто другое соревнование. Отправка остановлена.')
-            if token['identity_hash'] and token['identity_hash'] != identity:
-                error(409, 'Идентификатор соревнования изменился. Нужна повторная привязка.')
             with athlete_parse_slots:
                 snapshot = normalize_live_info(payload.resources)
                 standings, records = optional_tables(payload.resources)
                 snapshot = snapshot.model_copy(update={'standings': standings, 'records': records})
             validate_athlete_target(snapshot, publication)
+            current_dates = {session.date.isoformat() for session in snapshot.sessions}
             with write_transaction(conn):
                 token = verified_live_token(conn, payload.publication_id, request)
-                if normalized_meet_name(snapshot.meet.name) != normalized_meet_name(token['expected_name']) or (token['identity_hash'] and token['identity_hash'] != identity):
+                if (normalized_meet_name(snapshot.meet.name) != normalized_meet_name(token['expected_name'])
+                        or live_identity(payload.resources) != identity
+                        or normalized_meet_name(snapshot.meet.city) != normalized_meet_name(payload.resources['/globals'].get('city'))):
                     error(409, 'Открыто другое соревнование. Отправка остановлена.')
+                verified_live_identity(token, payload.resources, identity, meet_number, current_dates,
+                                       public_root, payload.publication_id)
                 path, envelope, changed = publish_snapshot(public_root, payload.publication_id, snapshot, 'live-info')
-                conn.execute('UPDATE athlete_live_tokens SET identity_hash=?,last_seen_at=? WHERE publication_id=?',
-                             (identity, utc_now(), payload.publication_id))
+                conn.execute('''UPDATE athlete_live_tokens SET identity_hash=?,
+                    identity_number=CASE WHEN ?='' THEN identity_number ELSE ? END,
+                    identity_dates=?,last_seen_at=? WHERE publication_id=?''',
+                             (identity, meet_number, meet_number,
+                              json.dumps(sorted(current_dates)), utc_now(), payload.publication_id))
                 if changed:
                     panel_audit(conn, request, 'live-info', 'athletes.live.sync', path,
                                 detail=envelope['revision'])
-        except ConflictingHeatAssignment as exc:
-            return response_error(422, 'Live Info содержит противоречивое распределение по заплывам.',
-                                  fields=[{'field': 'resources', 'code': 'conflicting_heat_assignment',
-                                           'event': exc.event_number}])
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             error(422, 'Некорректные данные Live Info. Проверьте источник.')
         except OSError:

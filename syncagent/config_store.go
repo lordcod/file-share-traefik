@@ -18,7 +18,12 @@ type pairing struct {
 
 func (p pairing) valid() bool {
 	base, err := validateBase(p.Source)
-	return err == nil && base == p.Source && p.PublicationID != "" && tokenPattern.MatchString(p.Token) && p.Identity.Fingerprint != "" && p.Identity.Anchor != "" && p.Identity.Name != "" && len(p.Identity.Dates) > 0
+	// Prior versions stored a session-specific Anchor and Fingerprint. Keep
+	// those fields when loading older DPAPI files, but do not require them for
+	// new pairings: sessions and programme identifiers can be renumbered.
+	return err == nil && base == p.Source && p.PublicationID != "" &&
+		tokenPattern.MatchString(p.Token) && normalizeText(p.Identity.Name) != "" &&
+		len(p.Identity.Dates) > 0
 }
 
 type pairingStore interface {

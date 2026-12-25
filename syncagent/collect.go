@@ -45,10 +45,9 @@ var (
 	ErrIncomplete  = errors.New("Live Info collection incomplete")
 )
 
-// SourceHeatConflict reports a contradictory read-only Live Info response.
-// The same entry was returned by two distinct heats of one event. Sending the
-// source would let the website show an incorrect heat, so retry locally until
-// Meet Manager's Live Info has a consistent view of the reseeded programme.
+// SourceHeatConflict is retained for compatibility with the agent's older
+// error-display code. Collect no longer raises it: ambiguous start-to-heat
+// assignments must be sent to the backend for evidence-based resolution.
 type SourceHeatConflict struct {
 	EventNumber string
 }
@@ -308,38 +307,35 @@ func marshalNoHTML(value any) ([]byte, error) {
 }
 
 func identityEqual(a, b MeetIdentity) bool {
-	// Pairing uses the first day and session anchor. Later sessions may be
-	// added without turning the same competition into a different meet.
-	return normalizeText(a.Name) == normalizeText(b.Name) &&
-		normalizeText(a.City) == normalizeText(b.City) &&
-		a.Number == b.Number && a.Anchor == b.Anchor &&
-		len(a.Dates) > 0 && len(b.Dates) > 0 && a.Dates[0] == b.Dates[0] &&
-		a.Fingerprint == b.Fingerprint
+	return sameGeneralMeet(a, b)
 }
 
 func expectedMatches(expected, actual MeetIdentity) bool {
-	if expected.Fingerprint != "" && expected.Fingerprint != actual.Fingerprint {
+	return sameGeneralMeet(expected, actual)
+}
+
+// A session's internal ID, initial date and old SHA fingerprint are *not*
+// stable identifiers: events, session ordering and programme dates change
+// during competition preparation. Preserve these fields on disk for existing
+// connections, but use only the general meet signals for comparison.
+//
+// A name is required and must match. City/meet number disambiguate when both
+// sides expose them; a missing field is not evidence of a changed meet.
+// Whenever both sets of dates are known, an overlap is necessary to avoid
+// accidentally switching to a same-name meet on a different day.
+func sameGeneralMeet(a, b MeetIdentity) bool {
+	if normalizeText(a.Name) == "" || normalizeText(b.Name) == "" ||
+		normalizeText(a.Name) != normalizeText(b.Name) {
 		return false
 	}
-	if expected.Name != "" && normalizeText(expected.Name) != normalizeText(actual.Name) {
+	if ac, bc := normalizeText(a.City), normalizeText(b.City); ac != "" && bc != "" && ac != bc {
 		return false
 	}
-	if expected.City != "" && normalizeText(expected.City) != normalizeText(actual.City) {
+	if a.Number != "" && b.Number != "" && strings.TrimSpace(a.Number) != strings.TrimSpace(b.Number) {
 		return false
 	}
-	if expected.Number != "" && expected.Number != actual.Number {
+	if len(a.Dates) > 0 && len(b.Dates) > 0 && !datesOverlap(a.Dates, b.Dates) {
 		return false
-	}
-	if expected.Anchor != "" && expected.Anchor != actual.Anchor {
-		return false
-	}
-	if len(expected.Dates) > 0 {
-		// A bound source may grow its programme after the initial pairing.
-		// The earliest date is part of the stable meet identity; later dates
-		// belong to the mutable schedule and are checked within collection.
-		if len(actual.Dates) == 0 || sortedDateSet(expected.Dates)[0] != actual.Dates[0] {
-			return false
-		}
 	}
 	return true
 }
@@ -489,10 +485,9 @@ func semanticHash(resources map[string]json.RawMessage) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// Reject contradictory source assignments before uploading a snapshot. This
-// checks only the public allowlisted fields of the collected projection. A
-// record listed under both entries and results in the SAME heat is expected;
-// the same record in two DIFFERENT heats of one event is not safe to publish.
+// Deprecated: kept only for legacy caller/test compatibility. Collect does
+// NOT call this function. The backend now resolves or leaves ambiguous heat
+// assignments unassigned using all available source evidence.
 func validateHeatAssignments(resources map[string]json.RawMessage) error {
 	listing, err := object(resources["/events"], "/events")
 	if err != nil {
@@ -563,7 +558,7 @@ func validateHeatAssignments(resources map[string]json.RawMessage) error {
 }
 
 func Collect(ctx context.Context, base string, expected MeetIdentity) (map[string]json.RawMessage, string, error) {
-	if expected.Fingerprint == "" && expected.Name == "" && expected.Anchor == "" {
+	if normalizeText(expected.Name) == "" {
 		return nil, "", fmt.Errorf("%w: expected meet identity required", ErrIncomplete)
 	}
 	f, err := newFetcher(base)
@@ -631,7 +626,10 @@ func Collect(ctx context.Context, base string, expected MeetIdentity) (map[strin
 				newSessions, se := f.get(ctx, "/events/bysession")
 				if ge == nil && se == nil {
 					current, ie := fromGlobalsAndSessions(newGlobal, newSessions)
-					if ie != nil || !identityEqual(initial, current) {
+					if ie != nil {
+						return nil, "", fmt.Errorf("%w: cannot confirm source identity after interrupted GET %s", ErrIncomplete, path)
+					}
+					if !identityEqual(initial, current) {
 						return nil, "", fmt.Errorf("%w: source switched during failed GET %s", ErrMeetChanged, path)
 					}
 				}
@@ -703,9 +701,9 @@ func Collect(ctx context.Context, base string, expected MeetIdentity) (map[strin
 		!sameSemantic(before["/events/bysession"], sessionsFinal) {
 		return nil, "", fmt.Errorf("%w: schedule or programme changed during collection; retry", ErrIncomplete)
 	}
-	if err := validateHeatAssignments(before); err != nil {
-		return nil, "", err
-	}
+	// Do not reject an entry repeated across different heats: Meet Manager may
+	// expose both its old and newly seeded assignment. Keep all sanitized source
+	// evidence so the backend can resolve it or leave the heat unassigned.
 	hash, err := semanticHash(before)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: hashing failed: %v", ErrIncomplete, err)
@@ -724,6 +722,21 @@ func sortedDateSet(dates []string) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+func datesOverlap(a, b []string) bool {
+	seen := make(map[string]bool, len(a))
+	for _, d := range a {
+		if d != "" {
+			seen[d] = true
+		}
+	}
+	for _, d := range b {
+		if d != "" && seen[d] {
+			return true
+		}
+	}
+	return false
 }
 
 // FetchCatalog accepts the public SwimTab catalog envelope or a bare array.
@@ -784,17 +797,16 @@ func FetchCatalog(ctx context.Context, catalogURL string) ([]CatalogEntry, error
 	return entries, nil
 }
 
-// MatchCatalog returns exact candidates only. The caller must request a manual
-// selection when the returned slice is empty or has more than one candidate.
+// MatchCatalog offers only equal normalized titles with overlapping session
+// dates. The UI must ask for manual selection when there are none or several.
 func MatchCatalog(identity MeetIdentity, entries []CatalogEntry) []CatalogEntry {
 	if normalizeText(identity.Name) == "" || len(identity.Dates) == 0 {
 		return nil
 	}
-	wanted := sortedDateSet(identity.Dates)
 	result := make([]CatalogEntry, 0, 1)
 	for _, item := range entries {
 		if normalizeText(item.Title) == normalizeText(identity.Name) &&
-			len(item.SessionDates) != 0 && strings.Join(sortedDateSet(item.SessionDates), "\x00") == strings.Join(wanted, "\x00") {
+			datesOverlap(identity.Dates, item.SessionDates) {
 			result = append(result, item)
 		}
 	}

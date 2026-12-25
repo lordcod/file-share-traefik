@@ -187,7 +187,8 @@ func openUI() error {
 }
 
 func run() error {
-	// The custom protocol carries a short-lived ticket, not the permanent key.
+	// Retain compatibility with old launch links. Current Panel opens the
+	// regular loopback browser URL; no protocol registration is necessary.
 	// Never include the raw argument in errors or command output.
 	var connectTicket string
 	if len(os.Args) > 1 && strings.HasPrefix(strings.ToLower(os.Args[1]), "swimtab-sync:") {
@@ -211,13 +212,6 @@ func run() error {
 		inspectCtx, stop := context.WithTimeout(ctx, 60*time.Second)
 		defer stop()
 		return inspectCLI(inspectCtx, *base)
-	}
-	if runtime.GOOS == "windows" && connectTicket == "" {
-		// Register the per-user launch association, not Windows autostart.
-		// Existing portable installs continue to work if registration is denied.
-		if err := RegisterCurrentConnectProtocol(); err != nil {
-			fmt.Fprintln(os.Stderr, "Не удалось зарегистрировать открытие SwimTab Sync из панели.")
-		}
 	}
 	source, err := validateBase(*base)
 	if err != nil {
@@ -274,36 +268,7 @@ func run() error {
 	if connectTicket == "" {
 		agent.resumeSaved()
 	}
-	if agent.snapshot().Phase == "idle" {
-		// Auto-discovery only reads local Live Info and the public catalog.
-		// It never starts sending or changes a saved, disabled resume setting.
-		go func() {
-			// A fast browser can preview a launch ticket before this goroutine
-			// runs. Wait for that short request and still perform discovery.
-			for ctx.Err() == nil {
-				s := agent.snapshot()
-				if s.Phase != "idle" && s.Phase != "unavailable" {
-					return
-				}
-				if !s.Connecting {
-					_ = agent.detect(ctx, s.Source)
-				}
-				phase := agent.snapshot().Phase
-				if phase != "idle" && phase != "unavailable" {
-					return
-				}
-				delay := 100 * time.Millisecond
-				if phase == "unavailable" {
-					delay = 10 * time.Second
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
-				}
-			}
-		}()
-	}
+	go WatchAgent(ctx, agent, WatchOptions{AllowResume: connectTicket == ""})
 	go func() {
 		<-ctx.Done()
 		agent.shutdown()

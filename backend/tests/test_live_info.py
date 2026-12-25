@@ -181,18 +181,125 @@ def add_conflicting_heat(source):
 
 
 @pytest.mark.parametrize('number', [68, '68'])
-def test_conflicting_heat_assignments_report_programme_number(number):
+def test_event_result_assignment_overrides_duplicate_heat_entries(number):
     source = sample_resources()
     source['/events']['9001']['number'] = number
     source['/entries/68'] = source.pop('/entries/1')
     add_conflicting_heat(source)
     before = deepcopy(source)
-    with pytest.raises(ConflictingHeatAssignment) as raised:
-        normalize_live_info(source)
-    assert raised.value.event_number == 68
-    assert type(raised.value.event_number) is int
-    assert str(raised.value) == 'Live Info содержит противоречивое распределение по заплывам.'
+    snapshot = normalize_live_info(source)
+    individual = next(s for s in snapshot.starts if not s.relay)
+    assert (individual.heatId, individual.lane, individual.result, individual.official) == (
+        '101', 3, '30.03', True)
+    assert len(snapshot.starts) == 2
+    assert {(p.category, p.place) for p in individual.places} == {('12 лет', 1), ('Юниоры', 3)}
     assert source == before
+
+
+def event_68_duplicate_entries():
+    """Sanitized reproduction: two heat views repeat four IDs/lane pairs.
+
+    Event entries specify neither heat nor lane; event results are empty.
+    """
+    source = sample_resources()
+    source['/events']['9001']['number'] = 68
+    source['/events']['9001']['heats'][0]['code'] = '1'
+    add_conflicting_heat(source)
+    source['/events']['9001']['heats'][1]['code'] = '2'
+    source['/entries/68'] = source.pop('/entries/1')
+    source['/results/68'] = source.pop('/results/9001')
+    source['/results/68']['agegroups'] = []
+    rows = [{'id': str(500+i), 'athleteid': str(i), 'clubid': '31'} for i in range(1, 5)]
+    source['/entries/68']['entries'] = deepcopy(rows)
+    for hid in ('101', '103'):
+        source[f'/heats/byid/{hid}']['status'] = 2
+        source[f'/heats/byid/{hid}']['entries'] = [
+            dict(row, lane=i) for i, row in enumerate(rows, 1)]
+    return source
+
+
+def test_four_ambiguous_starts_event_68_keep_entries_and_other_event():
+    source = event_68_duplicate_entries()
+    before = deepcopy(source)
+    snapshot = normalize_live_info(source)
+    individuals = [s for s in snapshot.starts if not s.relay]
+    assert len(individuals) == 4
+    assert {s.athleteIds for s in individuals} == {(stable_id(str(i)),) for i in range(1, 5)}
+    assert all(s.heatId is None and s.lane is None and s.result is None
+               and s.resultId is None and s.official is None for s in individuals)
+    relay = next(s for s in snapshot.starts if s.relay)
+    assert (relay.heatId, relay.lane, len(relay.athleteIds)) == ('102', 4, 4)
+    assert snapshot.summary()['races'] == 8
+    assert 'Нет распределения по заплывам: 4' in snapshot.summary()['warnings']
+    assert 'Не указаны дорожки: 4' in snapshot.summary()['warnings']
+    assert source == before
+    # Reverse response arrival and record order independently.
+    reversed_source = dict(reversed(list(deepcopy(source).items())))
+    for path in ('/entries/68', '/heats/byid/101', '/heats/byid/103'):
+        reversed_source[path]['entries'].reverse()
+    assert normalize_live_info(reversed_source) == snapshot
+
+
+def test_consistent_explicit_event_entry_assignment_overrides_duplicate_views():
+    source = event_68_duplicate_entries()
+    source['/entries/68']['entries'][0].update(heatid='103', lane=4)
+    # Selected heat view reports a different lane: do not choose either.
+    snapshot = normalize_live_info(source)
+    first = next(s for s in snapshot.starts if s.athleteIds == (stable_id('1'),))
+    assert (first.heatId, first.lane) == ('103', None)
+    source['/entries/68']['entries'][0]['lane'] = 1
+    first = next(s for s in normalize_live_info(source).starts if s.athleteIds == (stable_id('1'),))
+    assert (first.heatId, first.lane) == ('103', 1)
+
+
+def test_unique_direct_result_overrides_duplicate_entry_views():
+    source = event_68_duplicate_entries()
+    source['/heats/byid/103']['results'] = [
+        {'id': '501', 'athleteid': '1', 'lane': 5, 'swimtime': '30.03', 'place': 1}]
+    first = next(s for s in normalize_live_info(source).starts if s.athleteIds == (stable_id('1'),))
+    assert (first.heatId, first.lane, first.result, first.resultId) == ('103', 5, '30.03', '501')
+    assert [(p.category, p.place) for p in first.places] == [(None, 1)]
+
+
+def test_conflicting_result_heats_keep_only_agreed_result_fields():
+    source = event_68_duplicate_entries()
+    row = {'id': '501', 'athleteid': '1', 'swimtime': '30.03', 'lane': 1,
+           'place': 2, 'status': '2', 'points': '500', 'splits': {'25': '14.30'}}
+    source['/results/68']['agegroups'] = [
+        {'id': '501', 'results': [dict(row, heatid='101'), dict(row, heatid='103')]},
+        {'id': '502', 'results': [dict(row, heatid='101', place=3)]}]
+    snapshot = normalize_live_info(source)
+    first = next(s for s in snapshot.starts if s.athleteIds == (stable_id('1'),))
+    assert (first.heatId, first.lane, first.result, first.recordedTime, first.status) == (
+        None, None, None, '30.03', 'DSQ')
+    assert {(p.category, p.place) for p in first.places} == {('12 лет', 2), ('Юниоры', 3)}
+    assert first.points == '500'
+    assert first.splits == {'25': '14.30'}
+    # Contradictory time, rank, points and split cannot win by row order.
+    source['/results/68']['agegroups'][0]['results'][1].update(
+        swimtime='31.03', place=4, points='600', splits={'25': '15.30'})
+    conflicted = normalize_live_info(source)
+    first = next(s for s in conflicted.starts if s.athleteIds == (stable_id('1'),))
+    assert (first.heatId, first.lane, first.result, first.recordedTime, first.status) == (
+        None, None, None, None, 'DSQ')
+    assert first.points is None and first.splits == {}
+    assert [(p.category, p.place) for p in first.places] == [('Юниоры', 3)]
+    source['/results/68']['agegroups'].reverse()
+    for group in source['/results/68']['agegroups']:
+        group['results'].reverse()
+    assert normalize_live_info(source) == conflicted
+
+
+def test_conflicting_explicit_result_status_does_not_publish_valid_time():
+    source = event_68_duplicate_entries()
+    source['/heats/byid/101']['results'] = [
+        {'id': '501', 'athleteid': '1', 'swimtime': '30.03', 'status': '0', 'place': 1}]
+    source['/heats/byid/103']['results'] = [
+        {'id': '501', 'athleteid': '1', 'swimtime': '30.03', 'status': '2', 'place': 1}]
+    first = next(s for s in normalize_live_info(source).starts if s.athleteIds == (stable_id('1'),))
+    assert (first.heatId, first.lane, first.status, first.result, first.recordedTime) == (
+        None, None, None, None, None)
+    assert not first.places
 
 
 @pytest.mark.parametrize('number', [True, 68.5, '68.5', 'not-an-integer'])
@@ -214,6 +321,7 @@ def test_unassigned_heat_does_not_reject_unscheduled_start(heatid, raw_status, e
     snapshot = normalize_live_info(source)
     start = next(s for s in snapshot.starts if s.athleteIds == (stable_id('2'),))
     assert start.heatId is None
+    assert start.lane == 0
     assert start.status == expected_status
 
 

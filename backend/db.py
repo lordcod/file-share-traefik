@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS athlete_live_tokens (
     token_hash TEXT NOT NULL UNIQUE,
     expected_name TEXT NOT NULL,
     identity_hash TEXT,
+    identity_number TEXT NOT NULL DEFAULT '',
+    identity_dates TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     last_seen_at TEXT
 );
@@ -96,6 +98,12 @@ def init_db(path):
         with write_transaction(conn):
             if 'last_seen_at' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
                 conn.execute('ALTER TABLE athlete_live_tokens ADD COLUMN last_seen_at TEXT')
+            # Legacy tokens retain their original identity_hash. We migrate it
+            # only after the next verified full snapshot, never on DB startup.
+            if 'identity_number' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
+                conn.execute("ALTER TABLE athlete_live_tokens ADD COLUMN identity_number TEXT NOT NULL DEFAULT ''")
+            if 'identity_dates' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
+                conn.execute("ALTER TABLE athlete_live_tokens ADD COLUMN identity_dates TEXT NOT NULL DEFAULT '[]'")
             # Existing local installations may already have the first ticket
             # table. An unpreviewed ticket must never become claimable during
             # the upgrade; previewed_at is deliberately NULL by default.

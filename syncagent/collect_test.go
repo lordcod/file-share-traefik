@@ -254,10 +254,10 @@ func TestLaterSessionAddedAfterPairingRetainsStableIdentity(t *testing.T) {
 	if err != nil || len(resources) != 14 || len(hash) != 64 {
 		t.Fatalf("new stable cycle with later session should succeed: %v resources=%d", err, len(resources))
 	}
-	// Initial catalog association deliberately requires the complete date
-	// set; dates may grow only *after* pairing via the stable fingerprint.
-	if len(MatchCatalog(updated, []CatalogEntry{{Title: updated.Name, SessionDates: expected.Dates}})) != 0 {
-		t.Fatal("initial catalog matching must still require the full date set")
+	// Catalog pairing accepts partial date overlap; a session addition must
+	// not hide the correct candidate.
+	if len(MatchCatalog(updated, []CatalogEntry{{Title: updated.Name, SessionDates: expected.Dates}})) != 1 {
+		t.Fatal("catalog should match an overlapping session date")
 	}
 }
 
@@ -353,7 +353,7 @@ func TestCanceledRequestDoesNotContinue(t *testing.T) {
 	}
 }
 
-func TestCatalogExactTitleDatesAndAmbiguity(t *testing.T) {
+func TestCatalogExactTitleOverlappingDatesAndAmbiguity(t *testing.T) {
 	entries := []CatalogEntry{
 		{ID: "2026/A/1", Title: "  МАНДАРИНОВЫЙ  заплыв ", SessionDates: []string{"2026-12-27"}},
 		{ID: "2026/A/2", Title: "Мандариновый заплыв", SessionDates: []string{"2026-12-28"}},
@@ -372,7 +372,153 @@ func TestCatalogExactTitleDatesAndAmbiguity(t *testing.T) {
 	}
 	entries = append(entries, CatalogEntry{ID: "2026/A/4", Title: "Мандариновый заплыв", SessionDates: id.Dates})
 	if len(MatchCatalog(id, entries)) != 2 {
-		t.Fatal("ambiguous exact matches must be reported for manual choice")
+		t.Fatal("ambiguous overlapping matches must be reported for manual choice")
+	}
+	multiDay := MeetIdentity{Name: id.Name, Dates: []string{"2026-12-27", "2026-12-28"}}
+	if got := MatchCatalog(multiDay, entries); len(got) != 3 {
+		t.Fatalf("partially overlapping date sets must match all candidates: %+v", got)
+	}
+	if got := MatchCatalog(id, []CatalogEntry{{ID: "x", Title: "Other meet", SessionDates: id.Dates}}); len(got) != 0 {
+		t.Fatal("matching dates without matching title must not be automatic")
+	}
+}
+
+func TestStableIdentityIgnoresAnchorAndOldFingerprint(t *testing.T) {
+	base := MeetIdentity{Name: "  Кубок  ВОДНЫЙ ", City: "Москва", Number: "007", Dates: []string{"2026-12-25", "2026-12-26"},
+		Anchor: "first-session-10", Fingerprint: "legacy-first-day-hash"}
+	newProgramme := MeetIdentity{Name: "кубок водный", City: "москва", Number: "007", Dates: []string{"2026-12-26", "2026-12-27"},
+		Anchor: "completely-new-session-id", Fingerprint: "different-hash"}
+	if !identityEqual(base, newProgramme) || !expectedMatches(base, newProgramme) {
+		t.Fatal("changed programme, internal session ID and first date must preserve same meet")
+	}
+	withoutNumber := newProgramme
+	withoutNumber.Number = ""
+	if !identityEqual(base, withoutNumber) {
+		t.Fatal("missing optional number must not reject matching name/city/dates")
+	}
+	for label, change := range map[string]func(*MeetIdentity){
+		"name":   func(a *MeetIdentity) { a.Name = "Другой кубок" },
+		"city":   func(a *MeetIdentity) { a.City = "Казань" },
+		"number": func(a *MeetIdentity) { a.Number = "008" },
+		"dates":  func(a *MeetIdentity) { a.Dates = []string{"2027-01-03"} },
+	} {
+		actual := newProgramme
+		change(&actual)
+		if identityEqual(base, actual) || expectedMatches(base, actual) {
+			t.Errorf("different meet accepted with changed %s", label)
+		}
+	}
+	if identityEqual(base, MeetIdentity{City: base.City, Dates: base.Dates}) {
+		t.Fatal("name is mandatory, never match unverified identity")
+	}
+}
+
+func TestCollectAfterRenumberingFirstSessionDoesNotStop(t *testing.T) {
+	data := sampleReplies()
+	server, _ := fixtureServer(t, data, nil)
+	previous := inspectFixture(t, server.URL)
+	data["/events/bysession"] = strings.ReplaceAll(data["/events/bysession"], `"id":"700"`, `"id":"870"`)
+	current, err := Inspect(context.Background(), server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Anchor == previous.Anchor || current.Fingerprint == previous.Fingerprint || !identityEqual(previous, current) {
+		t.Fatal("renumbered session should change old marker but not general identity")
+	}
+	resources, hash, err := Collect(context.Background(), server.URL, previous)
+	if err != nil || len(resources) != 14 || len(hash) != 64 {
+		t.Fatalf("same meet with renumbered session should be collected: %v", err)
+	}
+}
+
+func TestSessionIDChangesMidReadReturnRetryNotMeetChanged(t *testing.T) {
+	data := sampleReplies()
+	server, _ := fixtureServer(t, data, func(path string, counter int, original string) (int, string) {
+		if path == "/events/bysession" && counter > 12 {
+			return http.StatusOK, strings.Replace(original, `"id":"700"`, `"id":"999"`, 1)
+		}
+		return http.StatusOK, original
+	})
+	id := inspectFixture(t, server.URL)
+	resources, hash, err := Collect(context.Background(), server.URL, id)
+	if !errors.Is(err, ErrIncomplete) || errors.Is(err, ErrMeetChanged) || resources != nil || hash != "" {
+		t.Fatalf("programme edits mid-read must trigger retry, not terminal stop: %v", err)
+	}
+}
+
+func TestMissingChildDuringSessionReseedingIsRetryable(t *testing.T) {
+	data := sampleReplies()
+	server, _ := fixtureServer(t, data, func(path string, counter int, original string) (int, string) {
+		if path == "/results/1" {
+			return http.StatusNotFound, `{}`
+		}
+		if path == "/events/bysession" && counter > 12 {
+			return http.StatusOK, strings.Replace(original, `"id":"700"`, `"id":"999"`, 1)
+		}
+		return http.StatusOK, original
+	})
+	previous := inspectFixture(t, server.URL)
+	resources, hash, err := Collect(context.Background(), server.URL, previous)
+	if !errors.Is(err, ErrIncomplete) || errors.Is(err, ErrMeetChanged) || resources != nil || hash != "" {
+		t.Fatalf("404 during programme reseeding must retry, not invalidate meet: %v", err)
+	}
+}
+
+func TestSameNamedDifferentMeetIsRejectedByCityNumberOrDate(t *testing.T) {
+	for label, change := range map[string]func(map[string]string){
+		"city": func(data map[string]string) {
+			data["/globals"] = strings.Replace(data["/globals"], "Мытищи", "Казань", 1)
+		},
+		"meet_number": func(data map[string]string) {
+			data["/globals"] = strings.Replace(data["/globals"], `"number":""`, `"number":"2"`, 1)
+		},
+		"disjoint_dates": func(data map[string]string) {
+			data["/globals"] = strings.ReplaceAll(data["/globals"], "2026-12-27", "2026-12-29")
+			data["/events/bysession"] = strings.ReplaceAll(data["/events/bysession"], "2026-12-27", "2026-12-29")
+		},
+	} {
+		t.Run(label, func(t *testing.T) {
+			data := sampleReplies()
+			server, _ := fixtureServer(t, data, nil)
+			initial := inspectFixture(t, server.URL)
+			// A previously unknown source number is not a mismatch. Test a
+			// genuinely different number when both sides expose one.
+			if label == "meet_number" {
+				initial.Number = "1"
+			}
+			change(data)
+			resources, hash, err := Collect(context.Background(), server.URL, initial)
+			if !errors.Is(err, ErrMeetChanged) || resources != nil || hash != "" {
+				t.Fatalf("different meet must not send data: %v", err)
+			}
+		})
+	}
+}
+
+func TestConflictingHeatAssignmentsPassThroughCollector(t *testing.T) {
+	data := sampleReplies()
+	data["/events"] = strings.Replace(data["/events"], `"code":"1","status":2}`, `"code":"1","status":2},{"id":"112","code":"2","status":2}`, 1)
+	data["/events/bysession"] = strings.Replace(data["/events/bysession"], `"id":"111","status":2}`, `"id":"111","status":2},{"id":"112","status":2}`, 1)
+	data["/heats/byid/112"] = `{"id":"112","eventid":"900","code":"2","status":2,"entries":[{"id":"501","athleteid":"10","lane":3}],"results":[]}`
+	server, _ := fixtureServer(t, data, nil)
+	id := inspectFixture(t, server.URL)
+	resources, hash, err := Collect(context.Background(), server.URL, id)
+	if err != nil || len(hash) != 64 {
+		t.Fatalf("same start in two heats should reach backend for resolution: %v", err)
+	}
+	for _, path := range []string{"/heats/byid/111", "/heats/byid/112"} {
+		obj, err := object(resources[path], path)
+		if err != nil {
+			t.Fatalf("missing heat evidence %s: %v", path, err)
+		}
+		entries, err := array(obj["entries"], path+".entries")
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("heat evidence was dropped at %s: %v", path, err)
+		}
+		entry, _ := object(entries[0], "entry")
+		if str(entry["id"]) != "501" {
+			t.Fatalf("start changed at %s", path)
+		}
 	}
 }
 

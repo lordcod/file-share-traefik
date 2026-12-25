@@ -53,11 +53,8 @@ const liveToken = ref('')
 const tokenCopied = ref(false)
 const liveBusy = ref(false)
 const liveError = ref('')
-const connectTicket = ref('')
 const connectError = ref('')
-let connectTimer: ReturnType<typeof setTimeout> | undefined
 const statusError = ref('')
-const now = ref(Date.now())
 const copiedDetail = ref('')
 const syncUrl = 'https://panel.swimtab.ru/api/athletes/live/sync'
 const controlsBusy = computed(() => busy.value || liveBusy.value || loadingStatus.value)
@@ -86,24 +83,11 @@ function stopWatching(message = ''): void {
 
 const validPreview = computed(() => Boolean(summary.value && reviewId.value))
 const pageUrl = computed(() => 'https://swimtab.ru/' + props.publication.id.split('/').map(encodeURIComponent).join('/') + '/athletes.html')
-// Published GitHub Release asset: a stable, public HTTPS download without login.
-const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.3/SwimTab-Sync.exe'
+const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.2.4/SwimTab-Sync.exe'
 const agentUrl = 'http://127.0.0.1:18765/'
-const agentProtocolUrl = computed(() => connectTicket.value ? 'swimtab-sync://connect?ticket=' + encodeURIComponent(connectTicket.value) : '')
-const agentFallbackUrl = computed(() => connectTicket.value ? agentUrl + '#connect=' + encodeURIComponent(connectTicket.value) : '')
-const contactTime = computed(() => publishTimeText(status.value?.live_last_seen_at ?? null))
-const liveState = computed(() => {
-  const s = status.value
-  if (!s || statusError.value) return 'Связь с агентом не проверена'
-  if (!s.live_connected) return 'Live Info не подключён'
-  if (!s.live_bound || !contactTime.value) return 'Ключ создан · ждём первую передачу'
-  const age = now.value - Date.parse(s.live_last_seen_at!)
-  return age >= 0 && age <= 120000 ? 'Недавно получен сигнал агента' : 'Давно не было сигнала агента'
-})
 
 function reset(): void {
   generation++
-  clearConnectTicket()
   connectError.value = ''
   stopWatching()
   fileHandle.value = null
@@ -140,7 +124,6 @@ async function loadStatus(restoreName = false): Promise<void> {
     if (sequence === generation && request === statusRequest) {
       status.value = result
       statusError.value = ''
-      now.value = Date.now()
       existing.value = result.published
       if (restoreName) {
         expectedName.value = result.live_expected_name ?? props.publication.title
@@ -158,7 +141,6 @@ async function loadStatus(restoreName = false): Promise<void> {
 }
 
 async function refreshLiveStatus(): Promise<void> {
-  now.value = Date.now()
   if (props.demo || controlsBusy.value || statusPolling || document.hidden) return
   const sequence = generation
   const request = ++statusRequest
@@ -181,41 +163,41 @@ onMounted(() => {
   void loadStatus(true)
   statusTimer = setInterval(() => { void refreshLiveStatus() }, 15000)
 })
-onUnmounted(() => { generation++; clearConnectTicket(); stopWatching(); if (statusTimer !== undefined) clearInterval(statusTimer) })
-
-function clearConnectTicket(): void {
-  if (connectTimer !== undefined) clearTimeout(connectTimer)
-  connectTimer = undefined
-  connectTicket.value = ''
-}
+onUnmounted(() => { generation++; stopWatching(); if (statusTimer !== undefined) clearInterval(statusTimer) })
 
 async function openAgent(): Promise<void> {
   if (props.demo || controlsBusy.value || source.value !== 'live-info') return
   const sequence = generation
   const publicationId = props.publication.id
-  liveBusy.value = true
   connectError.value = ''
-  clearConnectTicket()
+  // Reserve a normal browser tab during the click, before the asynchronous
+  // ticket request. No custom protocol or cross-origin fetch is required.
+  const tab = window.open('about:blank', '_blank')
+  if (!tab) {
+    connectError.value = 'Браузер заблокировал новую вкладку. Разрешите её открытие для панели и повторите попытку.'
+    return
+  }
+  tab.opener = null
+  liveBusy.value = true
   try {
     const name = expectedName.value.trim()
     const result = await api<LiveConnect>('/athletes/live/connect', 'POST', {
       publication_id: publicationId,
       ...(name ? { expected_name: name } : {}),
     })
-    if (sequence !== generation || props.publication.id !== publicationId || source.value !== 'live-info') return
+    if (sequence !== generation || props.publication.id !== publicationId || source.value !== 'live-info') {
+      tab.close()
+      return
+    }
     if (result.publication_id !== publicationId || !/^[A-Za-z0-9_-]{43}$/.test(result.ticket)) {
       throw new Error('Invalid connect response')
     }
-    connectTicket.value = result.ticket
-    connectTimer = setTimeout(clearConnectTicket, 180000)
-    // Only the short-lived single-use ticket goes to the registered app.
-    // No HTTP request to localhost is made from the panel.
-    const link = document.createElement('a')
-    link.href = agentProtocolUrl.value
-    link.rel = 'noreferrer'
-    document.body.append(link)
-    try { link.click() } finally { link.remove() }
+    if (tab.closed) throw new Error('Agent tab closed')
+    // The local page consumes and removes the one-time fragment. The
+    // permanent key is never included in the URL or exposed to the panel.
+    tab.location.replace(agentUrl + '#connect=' + encodeURIComponent(result.ticket))
   } catch {
+    tab.close()
     if (sequence === generation) {
       connectError.value = 'Не удалось подготовить подключение. Повторите попытку или подключитесь вручную.'
     }
@@ -227,7 +209,6 @@ async function openAgent(): Promise<void> {
 function chooseSource(next: Source): void {
   if (controlsBusy.value || source.value === next) return
   if (watchingFile.value && !window.confirm('Переключение остановит автообновление файла. Продолжить?')) return
-  clearConnectTicket()
   connectError.value = ''
   stopWatching()
   source.value = next
@@ -245,7 +226,6 @@ async function createLiveToken(): Promise<void> {
     status.value = currentStatus
     existing.value = currentStatus.published
     if (currentStatus.live_connected && !window.confirm('Заменить ключ? Старый ключ перестанет работать, агент нужно подключить заново.')) return
-    clearConnectTicket()
     liveToken.value = ''
     tokenCopied.value = false
     const result = await api<LiveToken>('/athletes/live/token', 'POST', {
@@ -269,7 +249,6 @@ async function createLiveToken(): Promise<void> {
 async function revokeLiveToken(): Promise<void> {
   if (props.demo || controlsBusy.value || !status.value?.live_connected || statusError.value) return
   if (!window.confirm('Отключить Live Info? Новые данные перестанут поступать, опубликованная страница останется доступной.')) return
-  clearConnectTicket()
   const sequence = generation
   liveBusy.value = true
   liveError.value = ''
@@ -504,15 +483,8 @@ async function pollFile(): Promise<void> {
         <strong><IconCircleCheck v-if="existing" :size="17" aria-hidden="true" />{{ existing ? 'Страница опубликована' : loadingStatus ? 'Проверяем состояние…' : demo ? 'Демонстрация' : status ? 'Страница ещё не опубликована' : 'Состояние неизвестно' }}</strong>
         <a v-if="existing" :href="pageUrl" target="_blank" rel="noopener noreferrer">Открыть <IconArrowUpRight :size="14" /></a>
       </div>
-      <p v-if="status?.source" class="maker-status-line">Текущий источник: <b>{{ status.source === 'lenex' ? 'Файл (LENEX)' : 'Live Info' }}</b></p>
-      <p v-if="publishTimeText(status?.updated_at)" class="maker-status-line">Последнее обновление: {{ publishTimeText(status?.updated_at) }}</p>
-      <div v-if="status?.live_connected || status?.source === 'live-info' || source === 'live-info'" class="maker-contact">
-        <strong>{{ liveState }}</strong>
-        <p v-if="contactTime">Последний сигнал: {{ contactTime }}. Это время связи с сервером, а не гарантия, что агент ещё запущен.</p>
-        <p v-else-if="status?.live_connected">После запуска агента здесь появится время первой передачи.</p>
-        <p v-else-if="status?.source === 'live-info'">Последние опубликованные данные остаются доступны.</p>
-      </div>
-      <p v-if="watchingFile" class="maker-status-line">Автообновление файла включено в этой вкладке.</p>
+      <p v-if="!demo" class="maker-status-line">Текущий источник: <b>{{ status?.source === 'lenex' ? 'Файл (LENEX)' : status?.source === 'live-info' ? 'Live Info' : '—' }}</b></p>
+      <p v-if="!demo" class="maker-status-line">Последнее обновление: {{ publishTimeText(status?.updated_at) || '—' }}</p>
       <p v-if="statusError" class="maker-error" role="alert">{{ statusError }}</p>
       <button v-if="!demo" type="button" class="maker-watch-button maker-refresh" :disabled="controlsBusy" @click="loadStatus()">Обновить состояние</button>
     </section>
@@ -572,25 +544,14 @@ async function pollFile(): Promise<void> {
     <template v-else>
       <section class="maker-step" aria-labelledby="maker-agent-heading">
         <h4 id="maker-agent-heading">Подключить SwimTab Sync</h4>
-        <p class="maker-muted maker-compact">На компьютере с Meet Manager запустите Live Info. Откройте SwimTab Sync: выбранное соревнование будет передано автоматически. Проверьте его и подтвердите подключение в программе.</p>
+        <p class="maker-muted maker-compact">На компьютере с Meet Manager запустите Live Info и SwimTab Sync. Откройте локальную страницу в браузере: выбранное соревнование будет передано автоматически. Проверьте его и запустите синхронизацию.</p>
         <button type="button" class="primary-button maker-publish maker-primary-link" :disabled="controlsBusy || demo" @click="openAgent">{{ liveBusy ? 'Подготавливаем…' : 'Открыть SwimTab Sync' }} <IconArrowUpRight :size="15" /></button>
         <p class="maker-hint">Действующее подключение будет заменено только после подтверждения в программе.</p>
-        <div v-if="connectTicket" class="maker-connect-result" role="status">
-          <strong>Запрос на открытие отправлен</strong>
-          <p>Подтвердите открытие программы в браузере, затем подключение в SwimTab Sync. Это ещё не означает, что синхронизация запущена.</p>
-          <div class="maker-agent-links maker-secondary-link">
-            <a :href="agentProtocolUrl" rel="noreferrer">Повторить открытие программы <IconArrowUpRight :size="14" /></a>
-            <a :href="agentFallbackUrl" target="_blank" rel="noopener noreferrer">Открыть уже запущенный SwimTab Sync в браузере <IconArrowUpRight :size="14" /></a>
-          </div>
-          <p>Ссылка одноразовая, действует 3 минуты. Если она уже использована или устарела, нажмите «Открыть SwimTab Sync» заново.</p>
-        </div>
         <p v-if="connectError" class="maker-error" role="alert">{{ connectError }}</p>
         <div v-if="!demo" class="maker-agent-links maker-secondary-link">
-          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.3 для Windows <IconArrowUpRight :size="14" /></a>
-          <a v-if="!connectTicket && status?.live_connected" :href="agentUrl" target="_blank" rel="noopener noreferrer">Управление уже запущенной программой <IconArrowUpRight :size="14" /></a>
+          <p class="maker-muted maker-compact">Если локальная страница не открывается, скачайте и запустите программу, затем повторите попытку.</p>
+          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.2.4 для Windows <IconArrowUpRight :size="14" /></a>
         </div>
-        <p v-if="status?.source === 'lenex'" class="maker-hint">Файл останется текущим источником до первой успешной передачи из Live Info.</p>
-        <p v-if="status?.live_bound" class="maker-hint">Остановить или возобновить синхронизацию можно в программе. Время последней связи показано выше.</p>
       </section>
 
       <details class="maker-details" :open="Boolean(liveToken) || undefined">
@@ -608,7 +569,6 @@ async function pollFile(): Promise<void> {
         </template>
         <button v-if="status?.live_connected" type="button" class="maker-watch-button maker-danger" :disabled="controlsBusy || demo || Boolean(statusError)" @click="revokeLiveToken">Отключить Live Info</button>
         <p v-if="status?.live_connected" class="maker-hint">Отключение отзывает ключ, но сохраняет опубликованную страницу.</p>
-        <a v-if="!demo" class="maker-watch-button" :href="agentUrl" target="_blank" rel="noopener noreferrer">Открыть локальную панель вручную</a>
       </details>
       <p v-if="liveError" class="maker-error" role="alert">{{ liveError }}</p>
 
@@ -634,10 +594,8 @@ async function pollFile(): Promise<void> {
 .maker-status-top strong svg,.maker-success svg{color:var(--success)}
 .maker-status-top a,.maker-agent-links a{color:var(--accent);font-weight:600;display:inline-flex;align-items:center;gap:4px;text-decoration:none}
 .maker-status-top a:hover,.maker-agent-links a:hover{text-decoration:underline}
-.maker-status-line,.maker-contact p{font-size:11.5px;color:#597488;line-height:1.5;margin:6px 0 0;overflow-wrap:anywhere}
+.maker-status-line{font-size:11.5px;color:#597488;line-height:1.5;margin:6px 0 0;overflow-wrap:anywhere}
 .maker-status-line b{font-weight:650;color:var(--ink)}
-.maker-contact{border-top:1px solid #e0e8ed;padding-top:9px;margin-top:9px;font-size:12px}
-.maker-contact strong{font-weight:650}
 .maker-method-heading h4,.maker-step h4{font-size:13px;font-weight:650;line-height:1.4;margin:0 0 5px}
 .maker-source{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:10px 0 17px}
 .maker-source button{display:grid;grid-template-rows:auto auto 1fr;justify-items:start;gap:4px;min-width:0;text-align:left;padding:10px;border:1px solid var(--rule);border-radius:6px;color:#597488;background:#fff;cursor:pointer;font:inherit}
@@ -694,8 +652,5 @@ async function pollFile(): Promise<void> {
 .maker-details:last-child{padding-bottom:0}
 .maker-details summary{font-weight:600;color:var(--accent);font-size:12px;cursor:pointer;line-height:1.5}
 .maker-danger{color:var(--danger)}
-.maker-connect-result{margin-top:12px;padding:10px;border:1px solid var(--rule);border-radius:6px;background:#f8fafc;font-size:12px;line-height:1.5}
-.maker-connect-result strong{font-weight:650}
-.maker-connect-result p{margin:6px 0 0;color:#597488}
 @media(max-width:500px){.athlete-maker{padding:17px}}
 </style>

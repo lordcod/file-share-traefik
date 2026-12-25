@@ -278,13 +278,8 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.identity = identity
-	if a.saved != nil && !identityEqual(a.saved.Identity, identity) {
-		if err := a.disarmLocked(); err != nil {
-			a.state.Phase = "failed"
-			a.state.Message = "Не удалось безопасно отключить прежнее автоподключение."
-			return err
-		}
-	}
+	// An unrelated open meet is not permission to send using the old key.
+	// Preserve its saved authorization so returning to that meet can resume.
 	a.state.SourceVerified = true
 	a.state.SourceReady = preflightErr == nil
 	a.state.Meet = &publicMeet{Name: identity.Name, City: identity.City, Number: identity.Number, Dates: identity.Dates}
@@ -418,6 +413,10 @@ func (a *agent) stopExplicit() error {
 	}
 	err := a.disarmLocked()
 	a.cancelLocked()
+	if !a.activeLocked() && a.state.Phase != "detecting" {
+		a.state.Phase = "stopped"
+		a.state.Message = "Синхронизация остановлена."
+	}
 	return err
 }
 
@@ -438,7 +437,7 @@ func (a *agent) cancelLocked() {
 func (a *agent) resumeSaved() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.activeLocked() || a.saved == nil || !a.saved.Resume || !a.saved.valid() {
+	if a.activeLocked() || a.state.Connecting || a.pendingTicket != "" || a.state.Phase == "detecting" || a.saved == nil || !a.saved.Resume || !a.saved.valid() {
 		return
 	}
 	p := *a.saved
@@ -528,10 +527,11 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 		if errors.Is(err, ErrMeetChanged) {
 			a.mu.Lock()
 			if a.state.Phase != "stopping" {
-				_ = a.disarmLocked()
+				// Keep the already authorized pairing. The watcher may resume
+				// it if that exact meet returns, never with a new target.
 				a.identity = MeetIdentity{}
 				a.state.Phase = "failed"
-				a.state.Message = "В Meet Manager открыто другое соревнование. Отправка остановлена. Выполните обнаружение заново."
+				a.state.Message = "В Meet Manager открыто другое соревнование. Ищем подходящую публикацию."
 				a.state.SourceVerified = false
 				a.state.SourceReady = false
 				a.state.PendingMatches = false

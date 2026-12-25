@@ -34,7 +34,7 @@ _BAD_TIME = {'', '0', '0.00', '00.00', '0:00.00', 'NT', 'N.T.'}
 
 
 class ConflictingHeatAssignment(ValueError):
-    """One start is assigned to multiple heats; only the programme number is public."""
+    """Legacy error type retained for callers of older normalizers."""
 
     def __init__(self, event_number: int):
         super().__init__('Live Info содержит противоречивое распределение по заплывам.')
@@ -207,14 +207,12 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
     heats = []
     heat_events: dict[str, str] = {}
     event_by_address: dict[str, str] = {}
-    event_numbers: dict[str, int] = {}
     for eid, payload in events_raw.items():
         raw_number = payload.get('number')
         if not (type(raw_number) is int or isinstance(raw_number, str) and
                 re.fullmatch(r'[+-]?[0-9]+', raw_number.strip())):
             raise ValueError('Некорректный номер программы Live Info.')
         number = int(raw_number)
-        event_numbers[eid] = number
         for address in (str(number), eid, _id(payload.get('eid'))):
             if address:
                 if address in event_by_address and event_by_address[address] != eid:
@@ -306,13 +304,13 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
     starts: dict[tuple[str, str], dict[str, Any]] = {}
 
     def merge(eid: str, record: dict, hid: str | None = None,
-              result: bool = False, rank_category: str | None = None) -> None:
+              result: bool = False, rank_category: str | None = None,
+              official: bool | None = None) -> None:
         if not isinstance(record, dict):
             raise ValueError('Старт Live Info должен быть объектом.')
         rid = _required_id(record.get('id'), f'event {eid}.entry.id')
         key = (eid, rid)
-        current = starts.setdefault(key, {'record': {}, 'result': False, 'heat': None,
-                                         'places': set(), 'official': None})
+        current = starts.setdefault(key, {'record': {}, 'observations': []})
         for field in ('athleteid', 'clubid', 'uniqueid'):
             old, new = current['record'].get(field), record.get(field)
             if old not in ('', None) and new not in ('', None) and _id(old) != _id(new):
@@ -324,26 +322,67 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
                               _items(values, f'relay {rid}.athletes'))
             if roster_ids(old_roster) != roster_ids(new_roster):
                 raise ValueError(f'Несогласованный состав эстафеты {rid}.')
-        current['record'].update({k: v for k, v in record.items() if v is not None and v != ''})
+        # Identity/roster fields are checked above. Mutable result and assignment
+        # fields are resolved below from evidence, never by last row wins.
+        current['record'].update({k: v for k, v in record.items()
+                                  if k in ('athleteid', 'clubid', 'uniqueid', 'athletes')
+                                  and v is not None and v != '' and v != []})
         record_heat = _id(record.get('heatid'))
         # Splash uses zero for an unassigned start. It must not erase a heat
         # established by another resource, or mask an invalid positive ID.
-        for assigned_heat in (record_heat if record_heat not in ('', '0') else None, hid):
+        explicit = record_heat if record_heat not in ('', '0') else None
+        for assigned_heat in (explicit, hid):
             if not assigned_heat:
                 continue
             if heat_events.get(assigned_heat) != eid:
                 raise ValueError(f'Заплыв {assigned_heat} не относится к дистанции {eid}.')
-            if current['heat'] and current['heat'] != assigned_heat:
-                raise ConflictingHeatAssignment(event_numbers[eid])
-            current['heat'] = assigned_heat
-        if result:
-            current['result'] = True
-            place = _optional_int(record.get('place'), 'result.place')
-            if place is not None and place > 0:
-                current['places'].add((rank_category, place))
+        lane = _optional_int(record.get('lane'), 'start.lane')
+        if lane is not None and lane < 0:
+            raise ValueError('Отрицательная дорожка у старта Live Info.')
+        place = _optional_int(record.get('place'), 'result.place') if result else None
+        if result and record.get('splits') is not None and not isinstance(record['splits'], dict):
+            raise ValueError('Некорректные отсечки у старта Live Info.')
+        current['observations'].append({
+            'record': record, 'explicit': explicit, 'direct': hid,
+            'result': result, 'lane': lane, 'official': official,
+            'place': place if place is not None and place > 0 else None,
+            'category': rank_category,
+        })
 
-    # GET responses may arrive in any order.  Apply event entries first, then
-    # age-group results, then the most recent direct heat view consistently.
+    def assignment(observations):
+        # A result's explicit heat or direct result location is stronger than
+        # duplicate entry views. Contradictory result evidence is not resolved
+        # by choosing the last (or lexically first) heat.
+        result_heats = {h for o in observations if o['result']
+                        for h in (o['explicit'], o['direct']) if h}
+        explicit_heats = {o['explicit'] for o in observations if o['explicit']
+                          and o['direct'] in (None, o['explicit'])}
+        direct_heats = {h for o in observations
+                        for h in (o['explicit'], o['direct']) if h}
+        candidates = result_heats or explicit_heats or direct_heats
+        return next(iter(candidates)) if len(candidates) == 1 else None
+
+    def consensus(values):
+        # Missing fields are not negative evidence; disagreements are unknown.
+        distinct = []
+        for value in values:
+            if value is not None and value not in distinct:
+                distinct.append(value)
+        return distinct[0] if len(distinct) == 1 else None
+
+    def preferred(primary, fallback, field):
+        values = [field(o) for o in primary]
+        return consensus(values) if any(v is not None for v in values) else consensus(field(o) for o in fallback)
+
+    def observation_status(o):
+        record = o['record']
+        raw = _clock(record.get('status'))
+        explicit = _RESULT_STATUS_CODES.get(raw, raw)
+        qual = _id(record.get('qualcode')).upper()
+        return explicit or (qual if qual in _RESULT_STATUSES else None)
+
+    # GET responses may arrive in any order. Group observations by start;
+    # evidence, rather than iteration order, determines the merged fields.
     def resource_order(item):
         path = item[0]
         kind = (0 if path.startswith('/entries/') else
@@ -370,9 +409,7 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
                     gid = _required_id(group.get('id'), f'{path}.agegroup.id')
                     category = agegroup_names.get(gid) or gid
                     for row in _items(group.get('results', []), f'{path}.results'):
-                        merge(eid, row, result=True, rank_category=category)
-                        if result_official is not None:
-                            starts[(eid, _id(row['id']))]['official'] = result_official
+                        merge(eid, row, result=True, rank_category=category, official=result_official)
         elif path.startswith('/heats/byid/'):
             hid = path[len('/heats/byid/'):]
             if hid not in heat_events or not isinstance(response, dict) or (
@@ -382,16 +419,12 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
             eid = heat_events[hid]
             heat_official = _official(response.get('official'), response.get('status'))
             for entry in _items(response.get('entries', []), f'{path}.entries'):
-                merge(eid, entry, hid=hid)
-                if heat_official is not None:
-                    starts[(eid, _id(entry['id']))]['official'] = heat_official
+                merge(eid, entry, hid=hid, official=heat_official)
             for row in _items(response.get('results', []), f'{path}.results'):
-                merge(eid, row, hid=hid, result=True)
-                if heat_official is not None:
-                    starts[(eid, _id(row['id']))]['official'] = heat_official
+                merge(eid, row, hid=hid, result=True, official=heat_official)
 
     starts_out = []
-    for (eid, rid), data in starts.items():
+    for (eid, rid), data in sorted(starts.items()):
         record = data['record']
         relay = bool(events_raw[eid].get('isrelay'))
         roster = record.get('athletes')
@@ -403,30 +436,67 @@ def normalize_live_info(resources: dict[str, Any]) -> CompetitionSnapshot:
             ids = (_required_id(record.get('athleteid'), f'event {eid}.athleteid'),)
         if len(set(ids)) != len(ids) or any(aid not in athlete_ids for aid in ids):
             raise ValueError(f'Недостоверный состав старта {rid}: неизвестный или повторный спортсмен.')
-        lane = _optional_int(record.get('lane'), 'start.lane')
-        if lane is not None and lane < 0:
-            raise ValueError(f'Отрицательная дорожка у старта {rid}.')
-        result_value = _result_time(record.get('swimtime')) if data['result'] else None
-        raw_status = _clock(record.get('status'))
-        explicit_status = _RESULT_STATUS_CODES.get(raw_status, raw_status)
-        qual = _id(record.get('qualcode')).upper()
-        status = explicit_status or (qual if qual in _RESULT_STATUSES else None)
+        observations = data['observations']
+        heat = assignment(observations)
+        results = [o for o in observations if o['result']]
+        entries = [o for o in observations if not o['result']]
+        # Lane and heat status may only come from the selected heat or an
+        # event-level observation not contradicting it. Without a reliable
+        # heat, even matching lane numbers in duplicate views prove nothing.
+        # If there was no heat evidence at all, retain a separately supplied
+        # lane as before. Only contradictory assignments require clearing both.
+        has_heat_evidence = any(o['explicit'] or o['direct'] for o in observations)
+        compatible = [o for o in observations
+                      if (heat is not None or not has_heat_evidence)
+                      and all(h in (None, heat) for h in (o['explicit'], o['direct']))]
+        lane = preferred([o for o in compatible if o['result']],
+                         [o for o in compatible if not o['result']], lambda o: o['lane'])
+        result_value = consensus(_result_time(o['record'].get('swimtime')) for o in results)
+        status = preferred(results, entries, observation_status)
+        # A conflicting disqualification/status cannot silently turn into a
+        # valid result. Suppress the time if the status itself is ambiguous.
+        def known_statuses(rows):
+            return {observation_status(o) for o in rows
+                    if observation_status(o) is not None or _id(o['record'].get('status')) == '0'}
+
+        statuses = known_statuses(results)
+        if not statuses:
+            statuses = known_statuses(entries)
+        else:
+            status = next(iter(statuses)) if len(statuses) == 1 else None
+        if len(statuses) > 1:
+            status = None
+            result_value = None
         disqualified = bool(status and status.upper() in _RESULT_STATUSES)
-        raw_splits = record.get('splits') if data['result'] else None
-        if raw_splits is not None and not isinstance(raw_splits, dict):
-            raise ValueError(f'Некорректные отсечки у старта {rid}.')
+        raw_splits = consensus({_id(k): _id(v) for k, v in o['record']['splits'].items()}
+                               for o in results if o['record'].get('splits'))
+        points = consensus(_clock(o['record'].get('points')) for o in results)
+        place_groups = {}
+        for o in results:
+            if o['place'] is not None:
+                place_groups.setdefault(o['category'], set()).add(o['place'])
+        places = [(category, next(iter(values))) for category, values in place_groups.items()
+                  if len(values) == 1]
+        if len(statuses) > 1:
+            # Do not publish ranking/points as an official result when the
+            # result status itself is contradictory.
+            points, places = None, []
+        event_results = [o for o in results if o['direct'] is None]
+        official = preferred([o for o in compatible if o['direct'] is not None],
+                             event_results, lambda o: o['official'])
+        team = preferred(results, entries, lambda o: _clock(o['record'].get('nametext') or o['record'].get('clubtext'))) if relay else None
         starts_out.append(Start(eventId=eid, athleteIds=tuple(athlete_links[i] for i in ids),
-                                heatId=data['heat'],
+                                heatId=heat,
                                 lane=lane, result=None if disqualified else result_value,
                                 recordedTime=result_value if disqualified else None,
-                                status=status, resultId=rid if data['result'] else None,
-                                points=_clock(record.get('points')) if data['result'] else None,
-                                splits={_id(k): _id(v) for k, v in (raw_splits or {}).items()},
-                                official=data['official'],
+                                status=status, resultId=rid if results else None,
+                                points=points,
+                                splits=raw_splits or {},
+                                official=official,
                                 places=tuple(Place(place=n, category=c)
-                                             for c, n in sorted(data['places'], key=lambda x: (x[0] or '', x[1]))),
+                                             for c, n in sorted(places, key=lambda x: (x[0] or '', x[1]))),
                                 relay=relay,
-                                team=_clock(record.get('nametext') or record.get('clubtext')) if relay else None))
+                                team=team))
     if sum(len(s.athleteIds) for s in starts_out) > MAX_RACES or len(starts_out) > MAX_RACES:
         raise ValueError('Слишком много стартов Live Info.')
 
