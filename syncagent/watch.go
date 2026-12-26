@@ -1,25 +1,8 @@
 package main
 
-// Continuous *discovery* for an installed agent. The watcher may read the
-// local Live Info source and the public catalog, but it never claims a device
-// ticket, sends resources or creates/extends per-publication authorization.
-//
-// Integration in main.go (replace the old one-shot discovery goroutine):
-//
-//     agent.resumeSaved() // normal launch only, as today
-//     go WatchAgent(ctx, agent, WatchOptions{
-//         Interval: 15 * time.Second,
-//         Timeout: 65 * time.Second,
-//         AllowResume: connectTicket == "",
-//     })
-//
-// Calling WatchAgent on an explicit connect-ticket launch is safe with
-// AllowResume=false: discovery is read-only and the pending ticket takes
-// priority. It never opens a browser; authorization of a new publication must
-// still use the existing explicit device-grant + Start flow.
-
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -34,8 +17,7 @@ type WatchOptions struct {
 	// Timeout bounds an individual discovery attempt. 0 => 65 seconds.
 	// The underlying detect method has its own 60-second timeout.
 	Timeout time.Duration
-	// AllowResume only permits the *previously armed, verified, exact same*
-	// saved publication to resume. Never set on an explicit ticket launch.
+	// AllowResume requires saved consent. Manual selections stay pinned.
 	AllowResume bool
 }
 
@@ -77,13 +59,17 @@ func WatchAgent(ctx context.Context, a *agent, options WatchOptions) {
 // The meet-switch path from syncLoop uses failed + ErrorCode=0 and clears the
 // prior SourceVerified flag; only that failed state is recoverable here.
 func watchEligibleLocked(a *agent) (source, phase string, previous MeetIdentity, ok bool) {
-	if a.updating || a.state.GlobalKeyChecking || a.activeLocked() || a.pendingTicket != "" || a.state.Connecting ||
+	if (a.deps.account != nil && a.global == nil) || a.updating || a.state.GlobalKeyChecking || a.activeLocked() || a.pendingTicket != "" || a.state.Connecting ||
 		a.state.Phase == "detecting" {
 		return "", "", MeetIdentity{}, false
 	}
 	phase = a.state.Phase
 	switch phase {
 	case "idle", "unavailable", "blocked", "ready":
+	case "stopped":
+		if a.deps.account == nil {
+			return "", "", MeetIdentity{}, false
+		}
 	case "failed":
 		if a.state.ErrorCode != 0 || a.state.SourceVerified {
 			return "", "", MeetIdentity{}, false
@@ -129,6 +115,9 @@ func watchCanResumeLocked(a *agent) bool {
 		a.state.Selected != a.saved.PublicationID {
 		return false
 	}
+	if a.state.Manual {
+		return a.manualTargetLocked() == a.saved.PublicationID
+	}
 	matches, savedMatches := 0, false
 	for _, entry := range a.state.Catalog {
 		if normalizeText(entry.Title) == normalizeText(a.identity.Name) &&
@@ -153,17 +142,43 @@ func watchStep(ctx context.Context, a *agent, opts WatchOptions) {
 	a.mu.Lock()
 	source, phase, previous, ok := watchEligibleLocked(a)
 	inspect := a.deps.inspect
+	account := a.global
 	a.mu.Unlock()
 	if !ok || source == "" || inspect == nil {
 		return
 	}
 
-	// "ready" already has a verified public snapshot. Avoid refetching the
-	// whole catalog/273 resource programme every 15s when the source has not
-	// changed. A cheap two-GET Inspect is sufficient to detect a switch.
-	if phase == "ready" && inspect != nil {
+	// "ready" already has a verified public snapshot. Avoid collecting the entire
+	// programme while the same competition remains open.
+	if (phase == "ready" || phase == "stopped") && inspect != nil {
 		current, err := inspect(ctx, source)
 		if err == nil && watchSameDisplay(previous, current) {
+			// Preserve the visible source and active picker while rechecking ACLs.
+			if a.deps.account != nil && account != nil {
+				entries, e := a.deps.account.allowedCatalog(ctx, account.Token)
+				a.mu.Lock()
+				_, latest, meet, still := watchEligibleLocked(a)
+				if !still || latest != phase || account != a.global || !watchSameDisplay(previous, meet) {
+					a.mu.Unlock()
+					return
+				}
+				if e != nil {
+					if errors.Is(e, errSession) {
+						a.expireSessionLocked()
+					} else {
+						a.state.Phase = "unavailable"
+						a.state.Message = "Не удалось обновить доступные публикации. Проверим снова."
+						a.state.Catalog = nil
+						a.state.Selected = ""
+						a.state.Matches = nil
+						a.state.SourceReady = false
+					}
+					a.mu.Unlock()
+					return
+				}
+				a.applyCatalogLocked(entries)
+				a.mu.Unlock()
+			}
 			watchResumeIfArmed(ctx, a, opts)
 			return
 		}
@@ -198,9 +213,8 @@ func watchResumeIfArmed(ctx context.Context, a *agent, opts WatchOptions) {
 		a.saved != nil && a.saved.Resume && a.saved.valid() && a.saved.GlobalID != "" &&
 		a.global != nil && a.global.ID == a.saved.GlobalID && a.saved.Source == a.state.Source {
 		target := a.globalTargetLocked()
-		if target != "" && (target != a.saved.PublicationID || !identityEqual(a.saved.Identity, a.identity)) {
-			// startLocked rechecks the match, disarms the old persisted binding,
-			// and arms the new one only after the first successful send.
+		if !a.state.Manual && target != "" && (target != a.saved.PublicationID || !identityEqual(a.saved.Identity, a.identity)) {
+			// Recheck the unique match and persist the new target under the lock.
 			_ = a.startLocked(target, "", true, true)
 			a.mu.Unlock()
 			return

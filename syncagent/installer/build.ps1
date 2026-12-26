@@ -1,10 +1,10 @@
 # Compile only. This script NEVER runs the installer, its EXE, or reg.exe.
 # In a clean Windows CI runner:
 #   pwsh -NoProfile -File syncagent/installer/build.ps1 `
-#     -Version 0.2.6 -SourceExe C:\build\SwimTab-Sync.exe -OutputDir C:\artifacts
+#     -Version 0.3.0 -SourceExe C:\build\SwimTab-Sync.exe -OutputDir C:\artifacts
 
 param(
-    [string]$Version = '0.2.6',
+    [string]$Version = '0.3.0',
     [Parameter(Mandatory = $true)][string]$SourceExe,
     [Parameter(Mandatory = $true)][string]$OutputDir,
     [string]$CompilerPath

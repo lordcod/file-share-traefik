@@ -1,6 +1,6 @@
 ﻿; SwimTab Sync — Inno Setup 6, current-user-only installer.
 ; Build (no installation/registry writes during compilation):
-; ISCC.exe /DAppVersion=0.2.6 /DSourceExe="C:\build\SwimTab-Sync.exe" /DOutputDir="C:\artifacts" SwimTab-Sync.iss
+; ISCC.exe /DAppVersion=0.3.0 /DSourceExe="C:\build\SwimTab-Sync.exe" /DOutputDir="C:\artifacts" SwimTab-Sync.iss
 ; Result: SwimTab-Sync-Setup.exe (stable download filename).
 ;
 ; Updating or uninstalling a running agent NEVER force-kills it. With clear
@@ -10,7 +10,7 @@
 ; migrated, deleted or modified by this script.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.6"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef SourceExe
   #define SourceExe "..\SwimTab-Sync.exe"

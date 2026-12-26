@@ -34,7 +34,7 @@ class InstallerSafetyTests(unittest.TestCase):
             "UsePreviousTasks=no",
         ):
             self.assertIn(directive, setup)
-        self.assertIn('#define AppVersion "0.2.6"', SCRIPT)
+        self.assertIn('#define AppVersion "0.3.0"', SCRIPT)
         self.assertIn('#ifndef SourceExe', SCRIPT)
         self.assertIn('#ifndef OutputDir', SCRIPT)
         self.assertIn('MessagesFile: "compiler:Languages\\Russian.isl"', section("Languages"))

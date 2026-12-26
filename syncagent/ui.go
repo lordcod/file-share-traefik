@@ -19,6 +19,7 @@ import (
 var agentHTML string
 
 type agentDeps struct {
+	account *sender
 	inspect func(context.Context, string) (MeetIdentity, error)
 	catalog func(context.Context) ([]CatalogEntry, error)
 	match   func(MeetIdentity, []CatalogEntry) []CatalogEntry
@@ -51,6 +52,9 @@ type publicEntry struct {
 	SessionDates []string
 }
 type publicState struct {
+	Manual              bool
+	Fingerprint         string
+	Username            string
 	Source              string
 	Meet                *publicMeet
 	Catalog             []publicEntry
@@ -119,12 +123,17 @@ func newAgent(source string, deps agentDeps, exit func()) (*agent, error) {
 	}
 	a := &agent{deps: deps, csrf: hex.EncodeToString(secret[:]), exit: exit,
 		state: publicState{Source: source, Phase: "idle", Message: "Обнаружьте соревнование в Live Info.", Panel: panelURL, RememberAvailable: deps.store != nil, StartupAvailable: deps.startup != nil, StartupEnabled: deps.startupOn}}
-	a.state.GlobalKeyAvailable = deps.globalStore != nil && deps.checkGlobalKey != nil
+	a.state.GlobalKeyAvailable = deps.globalStore != nil && (deps.account != nil || deps.checkGlobalKey != nil)
 	if deps.globalStore != nil {
 		g, err := deps.globalStore.Load()
 		if err != nil {
-			a.state.ConfigError = "Не удалось прочитать общий ключ. Проверьте системные параметры."
-		} else if g != nil && g.valid() {
+			a.state.ConfigError = "Не удалось прочитать сеанс. Войдите заново."
+		} else if g != nil && g.valid() && (deps.account == nil || g.Username != "") {
+			a.state.Manual = g.Manual
+			a.state.Username = g.Username
+			if base, err := validateBase(g.Source); err == nil {
+				a.state.Source = base
+			}
 			a.global = g
 			a.state.GlobalKeyConfigured = true
 		}
@@ -133,9 +142,11 @@ func newAgent(source string, deps agentDeps, exit func()) (*agent, error) {
 		p, err := deps.store.Load()
 		if err != nil {
 			a.state.ConfigError = "Сохранённое подключение не удалось прочитать. Настройте его заново."
-		} else if p != nil && p.valid() {
+		} else if p != nil && p.valid() && (deps.account == nil || (a.global != nil && p.GlobalID == a.global.ID)) {
 			a.saved = p
-			a.state.Source = p.Source
+			if deps.account == nil || a.global.Source == "" {
+				a.state.Source = p.Source
+			}
 			a.updateSavedLocked()
 		}
 	}
@@ -149,7 +160,7 @@ func (a *agent) updateSavedLocked() {
 	if a.saved != nil {
 		a.state.SavedPublication = a.saved.PublicationID
 		credentialOK := a.saved.GlobalID == "" || (a.global != nil && a.global.ID == a.saved.GlobalID)
-		a.state.ResumeEnabled = a.saved.Resume && credentialOK
+		a.state.ResumeEnabled = a.saved.Resume && credentialOK && a.saved.Source == a.state.Source
 		a.state.SavedUsable = credentialOK && a.saved.valid() && a.saved.Source == a.state.Source && identityEqual(a.saved.Identity, a.identity)
 	}
 }
@@ -302,6 +313,7 @@ func (a *agent) snapshot() publicState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	state := a.state
+	state.Fingerprint = a.identity.Fingerprint
 	state.Updating = a.updating
 	return state // slices are replaced, never mutated in place
 }
@@ -309,6 +321,32 @@ func (a *agent) snapshot() publicState {
 func (a *agent) activeLocked() bool {
 	return a.cancel != nil
 }
+func (a *agent) applyCatalogLocked(entries []CatalogEntry) {
+	identity := a.identity
+	matches := a.deps.match(identity, entries)
+	catalog := make([]publicEntry, 0, len(entries))
+	for _, entry := range entries {
+		catalog = append(catalog, publicEntry{ID: entry.ID, Title: entry.Title, Year: entry.Year, SessionDates: entry.SessionDates})
+	}
+	matchIDs := make([]string, 0, len(matches))
+	for _, entry := range matches {
+		matchIDs = append(matchIDs, entry.ID)
+	}
+	a.state.Catalog = catalog
+	a.state.Matches = matchIDs
+	a.updateSavedLocked()
+	a.state.Selected = ""
+	if len(matches) == 1 {
+		a.state.Selected = matches[0].ID
+	}
+	if a.state.Manual {
+		a.state.Selected = a.manualTargetLocked()
+		if a.state.Selected == "" && a.state.ResumeEnabled {
+			_ = a.disarmLocked()
+		}
+	}
+}
+
 func (a *agent) detect(ctx context.Context, source string) error {
 	base, err := validateBase(source)
 	if err != nil {
@@ -319,11 +357,29 @@ func (a *agent) detect(ctx context.Context, source string) error {
 		a.mu.Unlock()
 		return errors.New("Сначала остановите синхронизацию.")
 	}
+	var session string
+	if a.deps.account != nil {
+		if a.global == nil {
+			a.mu.Unlock()
+			return errSession
+		}
+		session = a.global.Token
+	}
 	if a.saved != nil && a.saved.Source != base {
 		if err := a.disarmLocked(); err != nil {
 			a.mu.Unlock()
 			return err
 		}
+	}
+	if a.deps.account != nil && a.global.Source != base {
+		g := *a.global
+		g.Source = base
+		g.ManualID, g.ManualTitle, g.ManualMeet = "", "", MeetIdentity{}
+		if err := a.deps.globalStore.Save(g); err != nil {
+			a.mu.Unlock()
+			return errors.New("Не удалось сохранить адрес Live Info.")
+		}
+		a.global = &g
 	}
 	a.identity = MeetIdentity{}
 	a.state.Source = base
@@ -355,9 +411,19 @@ func (a *agent) detect(ctx context.Context, source string) error {
 		a.mu.Unlock()
 		return errors.New("Не удалось прочитать соревнование из Live Info. Проверьте Meet Manager и повторите проверку.")
 	}
-	entries, err := a.deps.catalog(ctx)
+	var entries []CatalogEntry
+	if a.deps.account != nil {
+		entries, err = a.deps.account.allowedCatalog(ctx, session)
+	} else {
+		entries, err = a.deps.catalog(ctx)
+	}
 	if err != nil {
 		a.mu.Lock()
+		if errors.Is(err, errSession) {
+			a.expireSessionLocked()
+			a.mu.Unlock()
+			return err
+		}
 		a.state.Meet = &publicMeet{Name: identity.Name, City: identity.City, Number: identity.Number, Dates: identity.Dates}
 		a.state.Phase = "unavailable"
 		a.state.Message = "Live Info работает, но список публикаций SwimTab недоступен. Проверьте интернет и нажмите «Проверить снова»."
@@ -368,34 +434,21 @@ func (a *agent) detect(ctx context.Context, source string) error {
 	if a.deps.preflight != nil {
 		preflightErr = a.deps.preflight(ctx, base, identity)
 	}
-	matches := a.deps.match(identity, entries)
-	catalog := make([]publicEntry, 0, len(entries))
-	for _, entry := range entries {
-		catalog = append(catalog, publicEntry{ID: entry.ID, Title: entry.Title, Year: entry.Year, SessionDates: entry.SessionDates})
-	}
-	matchIDs := make([]string, 0, len(matches))
-	for _, entry := range matches {
-		matchIDs = append(matchIDs, entry.ID)
-	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.identity = identity
-	// An unrelated open meet is not permission to send using the old key.
-	// Preserve its saved authorization so returning to that meet can resume.
+	// Manual assignments are scoped to the detected competition.
 	a.state.SourceVerified = true
 	a.state.SourceReady = preflightErr == nil
 	a.state.Meet = &publicMeet{Name: identity.Name, City: identity.City, Number: identity.Number, Dates: identity.Dates}
-	a.state.Catalog = catalog
-	a.state.Matches = matchIDs
-	a.updateSavedLocked()
 	a.state.Phase = "ready"
+	a.applyCatalogLocked(entries)
 	a.state.Message = "Live Info проверен. Выберите публикацию и запустите синхронизацию."
-	if len(matches) == 1 {
-		a.state.Selected = matches[0].ID
-		a.state.Message = "Найдено одно совпадение. Проверьте публикацию перед запуском."
+	if a.state.Selected != "" {
+		a.state.Message = "Публикация найдена. Проверьте её перед запуском."
 	}
-	if a.state.SavedUsable {
-		for _, entry := range catalog {
+	if a.state.SavedUsable && a.deps.account == nil {
+		for _, entry := range a.state.Catalog {
 			if entry.ID == a.saved.PublicationID {
 				a.state.Selected = entry.ID
 				a.state.Message = "Найдена сохранённая привязка. Проверьте её и нажмите «Запустить синхронизацию»."
@@ -455,10 +508,17 @@ func (a *agent) startLocked(publicationID, token string, remember, resume bool) 
 	if !found {
 		return errors.New("Выберите публикацию из каталога.")
 	}
+	if a.deps.account != nil && (a.global == nil || token != "") {
+		return errSession
+	}
 	globalID := ""
 	if a.global != nil && (token == "" || token == a.global.Token) {
-		if !a.uniqueGlobalTargetLocked(publicationID) {
-			return errors.New("Для общего ключа нужно единственное совпадение названия и дат в каталоге. Уточните публикацию или используйте индивидуальный ключ.")
+		if a.state.Manual {
+			if a.manualTargetLocked() != publicationID {
+				return errors.New("Подтвердите публикацию для открытого соревнования.")
+			}
+		} else if !a.uniqueGlobalTargetLocked(publicationID) {
+			return errors.New("Выберите публикацию вручную или уточните название и даты.")
 		}
 		token = a.global.Token
 		globalID = a.global.ID
@@ -466,7 +526,7 @@ func (a *agent) startLocked(publicationID, token string, remember, resume bool) 
 		token = a.saved.Token
 	}
 	if !tokenPattern.MatchString(token) {
-		return errors.New("Введите ключ Live Info из панели SwimTab (43 символа).")
+		return errors.New("Войдите в SwimTab Sync.")
 	}
 	if resume && !remember {
 		return errors.New("Для автовозобновления необходимо сохранить подключение.")
@@ -478,7 +538,12 @@ func (a *agent) startLocked(publicationID, token string, remember, resume bool) 
 	if remember && (a.deps.store == nil || !p.valid()) {
 		return errors.New("Не удалось подтвердить стабильную привязку для сохранения.")
 	}
-	if err := a.disarmLocked(); err != nil {
+	if a.deps.account != nil && remember {
+		// Save Start before the first upload. Stop and terminal errors disarm it.
+		if err := a.rememberLocked(p); err != nil {
+			return err
+		}
+	} else if err := a.disarmLocked(); err != nil {
 		return err
 	}
 	if !remember && a.saved != nil {
@@ -508,7 +573,7 @@ func (a *agent) startLocked(publicationID, token string, remember, resume bool) 
 	a.cancel = cancel
 	a.runGlobal = globalID != ""
 	var pending *pairing
-	if remember {
+	if remember && a.deps.account == nil {
 		pending = &p
 	}
 	go a.syncLoop(ctx, a.state.Source, a.identity, publicationID, token, pending, false)
@@ -575,7 +640,9 @@ func (a *agent) resumeSaved() {
 	a.state.ErrorCode = 0
 	a.state.LastContact = ""
 	a.state.Meet = &publicMeet{Name: p.Identity.Name, City: p.Identity.City, Number: p.Identity.Number, Dates: p.Identity.Dates}
-	a.state.Catalog = []publicEntry{{ID: p.PublicationID, Title: p.Identity.Name}}
+	if a.deps.account == nil {
+		a.state.Catalog = []publicEntry{{ID: p.PublicationID, Title: p.Identity.Name}}
+	}
 	a.state.Phase = "starting"
 	a.state.Message = "Проверяем сохранённое соревнование перед возобновлением."
 	ctx, cancel := context.WithCancel(context.Background())
@@ -612,6 +679,14 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 		a.cancel()
 		a.cancel = nil
 	}()
+	send, heartbeat := a.deps.send, a.deps.heartbeat
+	a.mu.Lock()
+	if a.state.Manual && a.deps.account != nil && a.global != nil {
+		remote := *a.deps.account
+		remote.manualTitle = a.global.ManualTitle
+		send, heartbeat = remote.Send, remote.Heartbeat
+	}
+	a.mu.Unlock()
 	lastHash := ""
 	haveSuccess := false
 	var lastHeartbeat time.Time
@@ -659,6 +734,9 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 				a.identity = MeetIdentity{}
 				a.state.Phase = "failed"
 				a.state.Message = "В Meet Manager открыто другое соревнование. Ищем подходящую публикацию."
+				if a.state.Manual {
+					_ = a.disarmLocked()
+				}
 				a.state.SourceVerified = false
 				a.state.SourceReady = false
 				a.state.PendingMatches = false
@@ -679,9 +757,9 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 				a.setProgress("retry", "Live Info временно недоступен или снимок неполный. Повторим получение данных.")
 			}
 		} else if haveSuccess && hash != "" && hash == lastHash {
-			if a.deps.heartbeat != nil && time.Since(lastHeartbeat) >= a.deps.heartbeatInterval {
+			if heartbeat != nil && time.Since(lastHeartbeat) >= a.deps.heartbeatInterval {
 				lastHeartbeat = time.Now()
-				receipt, e := a.deps.heartbeat(ctx, publicationID, token)
+				receipt, e := heartbeat(ctx, publicationID, token)
 				if ctx.Err() != nil {
 					return
 				}
@@ -714,7 +792,7 @@ func (a *agent) syncLoop(ctx context.Context, source string, expected MeetIdenti
 				a.setProgress("running", "Данные не изменились. Ожидаем обновления.")
 			}
 		} else {
-			receipt, err := a.deps.send(ctx, publicationID, token, resources)
+			receipt, err := send(ctx, publicationID, token, resources)
 			if ctx.Err() != nil {
 				return
 			}
@@ -774,6 +852,10 @@ func (a *agent) bindingFailed(failure *sendError) {
 		return
 	}
 	_ = a.disarmLocked()
+	if failure.code == 401 && a.deps.account != nil {
+		a.expireSessionLocked()
+		return
+	}
 	if failure.code == 401 && !a.runGlobal && a.saved != nil && a.saved.GlobalID == "" && a.saved.PublicationID == a.state.Selected {
 		if err := a.deps.store.Clear(); err != nil {
 			a.saved.Token = ""
@@ -865,32 +947,36 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err = decodeBody(w, r, &body); err == nil {
 			err = a.detect(r.Context(), body.Source)
 		}
-	case "/start":
-		var body struct {
-			PublicationID, Token             string
-			Remember, Resume, ConfirmReplace bool
-		}
+	case "/login", "/logout":
+		var body struct{ Username, Password string }
 		if err = decodeBody(w, r, &body); err == nil {
-			err = a.startFromUIWithResume(r.Context(), body.PublicationID, body.Token, body.ConfirmReplace, body.Resume)
-		}
-	case "/system/key":
-		var body struct{ Token *string }
-		if err = decodeBody(w, r, &body); err == nil {
-			if body.Token == nil {
-				err = errors.New("Укажите общий ключ или пустую строку для удаления.")
-			} else {
-				err = a.setGlobalKey(r.Context(), *body.Token)
+			err = a.account(r.Context(), body.Username, body.Password, r.URL.Path == "/logout")
+			if err == nil && r.URL.Path == "/login" {
+				// Discovery reports its own status, independently of login.
+				_ = a.detect(r.Context(), a.snapshot().Source)
 			}
 		}
-	case "/connect/preview":
-		var body struct{ Ticket string }
-		if err = decodeBody(w, r, &body); err == nil {
-			err = a.previewConnection(r.Context(), body.Ticket)
+	case "/target":
+		var body struct {
+			Manual                            bool
+			PublicationID, Title, Fingerprint string
 		}
-	case "/connect/cancel":
-		var body struct{}
 		if err = decodeBody(w, r, &body); err == nil {
-			err = a.cancelConnection()
+			err = a.chooseTarget(body.Manual, body.PublicationID, body.Title, body.Fingerprint)
+		}
+	case "/start":
+		var body struct {
+			PublicationID, Fingerprint string
+			Manual                     bool
+		}
+		if err = decodeBody(w, r, &body); err == nil {
+			a.mu.Lock()
+			if body.Manual != a.state.Manual || body.Fingerprint != a.identity.Fingerprint || body.PublicationID != a.state.Selected {
+				err = errors.New("Соревнование изменилось. Проверьте выбор.")
+			} else {
+				err = a.startLocked(body.PublicationID, "", true, true)
+			}
+			a.mu.Unlock()
 		}
 	case "/stop":
 		err = a.stopExplicit()

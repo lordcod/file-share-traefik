@@ -47,12 +47,9 @@ func TestConnectEndToEnd(t *testing.T) {
 	remote := newSender(base + "/api/athletes/live/sync")
 	store := &fakePairStore{}
 	a, err := newAgent(source.URL, agentDeps{inspect: Inspect, collect: Collect, match: MatchCatalog, store: store, interval: 50 * time.Millisecond, maxBackoff: 200 * time.Millisecond,
-		catalog: func(ctx context.Context) ([]CatalogEntry, error) {
-			id, e := Inspect(ctx, source.URL)
-			return []CatalogEntry{{ID: publication, Title: id.Name, Year: 2026, SessionDates: id.Dates}}, e
-		},
-		preflight:      func(ctx context.Context, b string, id MeetIdentity) error { _, _, e := Collect(ctx, b, id); return e },
-		previewConnect: remote.PreviewConnect, claimConnect: remote.ClaimConnect, send: remote.Send, heartbeat: remote.Heartbeat}, nil)
+		account: &remote, globalStore: &fakeGlobalStore{},
+		preflight: func(ctx context.Context, b string, id MeetIdentity) error { _, _, e := Collect(ctx, b, id); return e },
+		send:      remote.Send, heartbeat: remote.Heartbeat}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,19 +57,19 @@ func TestConnectEndToEnd(t *testing.T) {
 		a.stop()
 		waitFor(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return !a.activeLocked() })
 	}()
+	if err = a.account(context.Background(), "sync_fixture", os.Getenv("SWIMTAB_E2E_PASSWORD"), false); err != nil {
+		t.Fatal(err)
+	}
 	if err = a.detect(context.Background(), source.URL); err != nil {
 		t.Fatal(err)
 	}
 	if !a.snapshot().SourceReady {
 		t.Fatal(a.snapshot().Message)
 	}
-	if err = a.previewConnection(context.Background(), os.Getenv("SWIMTAB_E2E_TICKET")); err != nil {
-		t.Fatal(err)
+	if s := a.snapshot(); s.Selected != publication || s.Sent != 0 || s.Username != "sync_fixture" {
+		t.Fatal("unexpected FTP match")
 	}
-	if s := a.snapshot(); !s.PendingMatches || s.PendingReplace || s.Sent != 0 {
-		t.Fatal("unexpected preview state")
-	}
-	if err = a.startFromUI(context.Background(), publication, "", false); err != nil {
+	if err = a.startWithOptions(publication, "", true, true); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)

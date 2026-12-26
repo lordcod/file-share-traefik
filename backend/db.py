@@ -37,6 +37,19 @@ CREATE TABLE IF NOT EXISTS audit (
     ip TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'ftp'
 );
+CREATE TABLE IF NOT EXISTS sync_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sync_sessions_user ON sync_sessions(user_id);
+CREATE TRIGGER IF NOT EXISTS revoke_sync_session
+AFTER UPDATE OF active,role,password_hash,username ON users
+WHEN OLD.active != NEW.active OR OLD.role != NEW.role
+    OR OLD.password_hash != NEW.password_hash OR OLD.username != NEW.username
+BEGIN
+    DELETE FROM sync_sessions WHERE user_id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -59,25 +72,7 @@ CREATE TABLE IF NOT EXISTS id_sequences (
     entity TEXT PRIMARY KEY CHECK(entity IN ('users','rules')),
     last_id INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS athlete_live_tokens (
-    publication_id TEXT PRIMARY KEY,
-    token_hash TEXT NOT NULL UNIQUE,
-    expected_name TEXT NOT NULL,
-    identity_hash TEXT,
-    identity_number TEXT NOT NULL DEFAULT '',
-    identity_dates TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    last_seen_at TEXT
-);
--- The manually managed system credential is separate from all legacy,
--- per-publication Live Info tokens. The plaintext is never stored.
-CREATE TABLE IF NOT EXISTS athlete_live_system_key (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    token_hash TEXT NOT NULL UNIQUE,
-    created_at TEXT NOT NULL
-);
--- Stable identity is pinned independently for each catalog publication.
--- Replacing the system key never silently changes existing meet bindings.
+-- Keep previous competition identities when upgrading without accepting legacy secrets.
 CREATE TABLE IF NOT EXISTS athlete_live_system_bindings (
     publication_id TEXT PRIMARY KEY,
     identity_hash TEXT NOT NULL,
@@ -87,18 +82,6 @@ CREATE TABLE IF NOT EXISTS athlete_live_system_bindings (
     created_at TEXT NOT NULL,
     last_seen_at TEXT
 );
-CREATE TABLE IF NOT EXISTS athlete_live_connect_tickets (
-    publication_id TEXT PRIMARY KEY,
-    ticket_hash TEXT NOT NULL UNIQUE,
-    session_hash TEXT NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
-    expected_name TEXT NOT NULL,
-    expires_at INTEGER NOT NULL,
-    previewed_at INTEGER,
-    previewed_token_hash TEXT,
-    previewed_live_name TEXT
-);
-CREATE INDEX IF NOT EXISTS athlete_live_connect_expiry_idx ON athlete_live_connect_tickets(expires_at);
-CREATE INDEX IF NOT EXISTS athlete_live_connect_session_idx ON athlete_live_connect_tickets(session_hash);
 """
 
 def database_path():
@@ -114,27 +97,10 @@ def init_db(path):
             raise RuntimeError("Unsupported database schema version")
         conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + "\nPRAGMA user_version=1;\nCOMMIT;")
         with write_transaction(conn):
-            if 'last_seen_at' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
-                conn.execute('ALTER TABLE athlete_live_tokens ADD COLUMN last_seen_at TEXT')
-            # Legacy tokens retain their original identity_hash. We migrate it
-            # only after the next verified full snapshot, never on DB startup.
-            if 'identity_number' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
-                conn.execute("ALTER TABLE athlete_live_tokens ADD COLUMN identity_number TEXT NOT NULL DEFAULT ''")
-            if 'identity_dates' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_tokens)')}:
-                conn.execute("ALTER TABLE athlete_live_tokens ADD COLUMN identity_dates TEXT NOT NULL DEFAULT '[]'")
             if 'expected_name' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_system_bindings)')}:
                 # Only older experimental shared-binding databases lack the
                 # title; empty is intentionally untrusted until a full sync.
                 conn.execute("ALTER TABLE athlete_live_system_bindings ADD COLUMN expected_name TEXT NOT NULL DEFAULT ''")
-            # Existing local installations may already have the first ticket
-            # table. An unpreviewed ticket must never become claimable during
-            # the upgrade; previewed_at is deliberately NULL by default.
-            if 'previewed_at' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_connect_tickets)')}:
-                conn.execute('ALTER TABLE athlete_live_connect_tickets ADD COLUMN previewed_at INTEGER')
-            if 'previewed_token_hash' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_connect_tickets)')}:
-                conn.execute('ALTER TABLE athlete_live_connect_tickets ADD COLUMN previewed_token_hash TEXT')
-            if 'previewed_live_name' not in {row['name'] for row in conn.execute('PRAGMA table_info(athlete_live_connect_tickets)')}:
-                conn.execute('ALTER TABLE athlete_live_connect_tickets ADD COLUMN previewed_live_name TEXT')
             for entity in ("users", "rules"):
                 largest = conn.execute(f"SELECT coalesce(max(id),0) FROM {entity}").fetchone()[0]
                 conn.execute("""INSERT INTO id_sequences(entity,last_id) VALUES(?,?)

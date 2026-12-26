@@ -23,9 +23,9 @@ import (
 	"time"
 )
 
-// Inject with -ldflags '-X main.agentVersion=0.2.6' when packaging releases.
+// Inject with -ldflags '-X main.agentVersion=0.3.0' when packaging releases.
 // The version embedded into the Go EXE MUST equal the Inno AppVersion.
-var agentVersion = "0.2.6"
+var agentVersion = "0.3.0"
 
 const (
 	updateReleasesAPI         = "https://api.github.com/repos/lordcod/file-share-traefik/releases?per_page=100"

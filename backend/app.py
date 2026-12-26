@@ -14,7 +14,7 @@ from threading import BoundedSemaphore
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -32,7 +32,7 @@ from backend.athlete_pages.standings import optional_tables
 from shared.acl import PASSWORD_HASHER, audit, check_access, normalize_path, utc_now, validate_rule, verify_password
 
 SESSION_SECONDS = 12 * 60 * 60
-LIVE_CONNECT_SECONDS = 180
+SYNC_SESSION_SECONDS = 30 * 24 * 60 * 60
 LOGIN_WINDOW = 5 * 60
 COOKIE = "swimtab_session"
 MAX_BODY_BYTES = 65536
@@ -102,26 +102,8 @@ class AthletesPublish(BaseModel):
 
 
 class LiveTarget(BaseModel):
+    manual_title: str | None = Field(default=None, min_length=1, max_length=512)
     publication_id: str = Field(max_length=512)
-
-
-class LiveToken(LiveTarget):
-    expected_name: str = Field(min_length=1, max_length=512)
-
-
-class LiveConnect(LiveTarget):
-    model_config = ConfigDict(extra='forbid')
-    expected_name: str | None = Field(default=None, min_length=1, max_length=512)
-
-
-class LiveConnectTicket(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    ticket: str = Field(pattern=r'^[A-Za-z0-9_-]{43}$')
-    current_token: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{43}$')
-
-
-class LiveClaimTicket(LiveConnectTicket):
-    confirm_replace: bool = Field(default=False, strict=True)
 
 
 class LiveSync(LiveTarget):
@@ -530,23 +512,18 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             stored = read_publication(public_root, publication_id) or {}
         except (ValueError, OSError):
             error(503, 'Сохранённая модель временно недоступна.')
-        live = conn.execute('SELECT expected_name,identity_hash,last_seen_at FROM athlete_live_tokens WHERE publication_id=?', (publication_id,)).fetchone()
-        system_configured = conn.execute('SELECT 1 FROM athlete_live_system_key WHERE singleton=1').fetchone()
         shared = conn.execute('''SELECT identity_hash,expected_name,identity_dates,last_seen_at
-            FROM athlete_live_system_bindings WHERE publication_id=?''', (publication_id,)).fetchone() if system_configured else None
-        # A global publication is connected without creating/elevating a
-        # legacy per-publication token or showing a system-key plaintext.
-        # Do not advertise a stale binding after a catalog title/date edit.
+            FROM athlete_live_system_bindings WHERE publication_id=?''', (publication_id,)).fetchone()
         shared_dates = set(json.loads(shared['identity_dates'])) if shared else set()
         use_shared = bool(shared and shared['identity_hash']
                           and normalized_meet_name(shared['expected_name']) == normalized_meet_name(publication['title'])
                           and shared_dates.intersection(publication.get('sessionDates') or []))
         return {'published': page.is_file() and not page.is_symlink(),
                 'source': stored.get('source'), 'updated_at': stored.get('updatedAt'),
-                'revision': stored.get('revision'), 'live_connected': use_shared or live is not None,
-                'live_expected_name': publication['title'] if use_shared else live['expected_name'] if live else None,
-                'live_bound': use_shared or bool(live and live['identity_hash']),
-                'live_last_seen_at': shared['last_seen_at'] if use_shared else live['last_seen_at'] if live else None,
+                'revision': stored.get('revision'), 'live_connected': use_shared,
+                'live_expected_name': publication['title'] if use_shared else None,
+                'live_bound': use_shared,
+                'live_last_seen_at': shared['last_seen_at'] if use_shared else None,
                 'url': '/' + '/'.join(quote(
                     part, safe='') for part in publication_id.split('/')) + '/athletes.html'}
 
@@ -583,10 +560,6 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             summary = snapshot.summary()
             with write_transaction(conn):
                 path, envelope, changed = publish_snapshot(public_root, payload.publication_id, snapshot, 'lenex')
-                # LENEX is an equal publication source, not a credential
-                # management action. Keep the existing Live Info key, bound
-                # source identity and pending one-use pairing ticket intact.
-                # Operators revoke/rotate keys explicitly in system settings.
                 panel_audit(conn, request, user['username'], 'athletes.publish', path,
                             detail=f"{summary['athletes']} athletes, {summary['races']} starts")
         except ValueError as exc:
@@ -595,219 +568,120 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             error(503, 'Не удалось сохранить страницу спортсменов.')
         return {'published': True, 'url': path, 'summary': summary, 'revision': envelope['revision']}
 
-    def checked_live_name(value):
-        name = value.strip()
-        if (len(name) > 512 or not normalized_meet_name(name)
-                or any(unicodedata.category(char).startswith('C') for char in name)):
-            error(422, 'Укажите точное название соревнования в Meet Manager.')
-        return name
-
-    def rotate_live_token(conn, publication_id, name):
-        token = secrets.token_urlsafe(32)
-        conn.execute('''INSERT INTO athlete_live_tokens(publication_id,token_hash,expected_name,identity_hash,created_at)
-            VALUES(?,?,?,NULL,?) ON CONFLICT(publication_id) DO UPDATE SET token_hash=excluded.token_hash,
-            expected_name=excluded.expected_name,identity_hash=NULL,identity_number='',
-            identity_dates='[]',created_at=excluded.created_at,last_seen_at=NULL''',
-                     (publication_id, digest(token), name, utc_now()))
-        conn.execute('DELETE FROM athlete_live_connect_tickets WHERE publication_id=?', (publication_id,))
-        return token
-
-    @app.post('/api/athletes/live/token')
-    def issue_live_token(payload: LiveToken, request: Request, user=Depends(admin), conn=Depends(connection)):
-        selected_publication(payload.publication_id)
-        name = checked_live_name(payload.expected_name)
-        with write_transaction(conn):
-            token = rotate_live_token(conn, payload.publication_id, name)
-            panel_audit(conn, request, user['username'], 'athletes.live.pair', '/' + payload.publication_id)
-        return {'token': token, 'publication_id': payload.publication_id, 'expected_name': name}
-
-    @app.post('/api/athletes/live/connect')
-    def create_live_connect(payload: LiveConnect, request: Request,
-                            user=Depends(admin), conn=Depends(connection)):
-        body_only_live_connect(request)
-        publication = selected_publication(payload.publication_id)
-        ticket = secrets.token_urlsafe(32)
-        with write_transaction(conn):
-            now = int(time.time())
-            session = conn.execute('''SELECT 1 FROM sessions s JOIN users u ON u.id=s.user_id
-                WHERE s.token_hash=? AND s.expires_at>? AND u.active=1 AND u.role='admin' ''',
-                                   (user['token_hash'], now)).fetchone()
-            if session is None:
-                error(401, 'Authentication required')
-            live = conn.execute('SELECT expected_name FROM athlete_live_tokens WHERE publication_id=?',
-                                (payload.publication_id,)).fetchone()
-            name = checked_live_name(payload.expected_name if payload.expected_name is not None else
-                                     live['expected_name'] if live else publication['title'])
-            conn.execute('DELETE FROM athlete_live_connect_tickets WHERE expires_at<=?', (now,))
-            conn.execute('''INSERT INTO athlete_live_connect_tickets
-                (publication_id,ticket_hash,session_hash,expected_name,expires_at,
-                 previewed_at,previewed_token_hash,previewed_live_name)
-                VALUES(?,?,?,?,?,NULL,NULL,NULL)
-                ON CONFLICT(publication_id) DO UPDATE SET ticket_hash=excluded.ticket_hash,
-                session_hash=excluded.session_hash,expected_name=excluded.expected_name,
-                expires_at=excluded.expires_at,previewed_at=NULL,
-                previewed_token_hash=NULL,previewed_live_name=NULL''',
-                         (payload.publication_id, digest(ticket), user['token_hash'], name, now + LIVE_CONNECT_SECONDS))
-        return {'ticket': ticket, 'publication_id': payload.publication_id, 'expected_name': name,
-                'live_connected': live is not None}
-
-    def valid_live_connect(conn, ticket):
-        now = int(time.time())
-        row = conn.execute('''SELECT t.publication_id,t.expected_name,t.previewed_at,
-            t.previewed_token_hash,t.previewed_live_name,u.username,
-            l.token_hash AS current_hash,l.expected_name AS current_name
-            FROM athlete_live_connect_tickets t JOIN sessions s ON s.token_hash=t.session_hash
-            JOIN users u ON u.id=s.user_id
-            LEFT JOIN athlete_live_tokens l ON l.publication_id=t.publication_id
-            WHERE t.ticket_hash=? AND t.expires_at>? AND s.expires_at>? AND u.active=1 AND u.role='admin' ''',
-                           (digest(ticket), now, now)).fetchone()
-        if row is None:
-            error(410, 'Ссылка для подключения устарела. Откройте Sync заново из панели SwimTab.')
-        return row
-
-    def reusable_live_token(row, current_token):
-        return bool(current_token and row['current_hash']
-                    and normalized_meet_name(row['current_name']) == normalized_meet_name(row['expected_name'])
-                    and hmac.compare_digest(digest(current_token), row['current_hash']))
-
     def body_only_live_connect(request):
-        # A browser history, referrer or access log must not receive the ticket
-        # or a live token via a URL. Native Sync must send credentials in POST JSON.
         if request.scope.get('query_string'):
             error(400, 'Передавайте данные подключения только в теле POST-запроса.')
 
-    @app.post('/api/athletes/live/connect/preview')
-    def preview_live_connect(payload: LiveConnectTicket, request: Request, conn=Depends(connection)):
+    def ftp_identity(user):
+        # Only the configured primary FTP account has unrestricted access.
+        # Other administrators and panel-only roles cannot sign in to Sync.
+        return user['role'] == 'ftp' or (user['role'] == 'admin' and user['id'] == app.state.root_id)
+
+    @app.post('/api/athletes/live/login')
+    def sync_login(payload: Login, request: Request, conn=Depends(connection)):
         body_only_live_connect(request)
+        user, buckets = verify_login(payload, request, conn, ftp=True)
+        session = secrets.token_urlsafe(32)
+        now = int(time.time())
         with write_transaction(conn):
-            row = valid_live_connect(conn, payload.ticket)
-            selected_publication(row['publication_id'])
-            conn.execute('''UPDATE athlete_live_connect_tickets
-                SET previewed_at=?,previewed_token_hash=?,previewed_live_name=?
-                WHERE ticket_hash=?''', (int(time.time()), row['current_hash'],
-                                          row['current_name'], digest(payload.ticket)))
-        return {'publication_id': row['publication_id'], 'expected_name': row['expected_name'],
-                'live_connected': bool(row['current_hash']),
-                'reusable': reusable_live_token(row, payload.current_token)}
+            current = fetch_user(conn, user['id'])
+            if (not current['active'] or not ftp_identity(current)
+                    or current['password_hash'] != user['password_hash'] or current['username'] != user['username']):
+                error(401, 'Invalid credentials')
+            conn.execute("DELETE FROM sync_sessions WHERE expires_at<=?", (now,))
+            conn.execute("INSERT INTO sync_sessions VALUES(?,?,?)",
+                         (digest(session), user['id'], now + SYNC_SESSION_SECONDS))
+            conn.execute("DELETE FROM login_attempts WHERE bucket=?", (buckets[1][0],))
+            panel_audit(conn, request, user['username'], 'sync.login')
+        return {'session': session, 'username': user['username']}
 
-    @app.post('/api/athletes/live/connect/claim')
-    def claim_live_connect(payload: LiveClaimTicket, request: Request, conn=Depends(connection)):
+    def sync_user(conn, request):
         body_only_live_connect(request)
-        # All checks and redemption are serialized with rotation, revoke and
-        # LENEX publication. A stale reusable preview must not rotate a token.
-        with write_transaction(conn):
-            row = valid_live_connect(conn, payload.ticket)
-            if row['previewed_at'] is None:
-                error(409, 'Сначала проверьте соревнование и подключение в SwimTab Sync.')
-            selected_publication(row['publication_id'])
-            row = valid_live_connect(conn, payload.ticket)
-            # Compare-and-swap against the state the user just reviewed.
-            # A revoke, another pairing or new token between preview and claim
-            # must force a fresh preview even when confirm_replace=true.
-            if (row['previewed_token_hash'] != row['current_hash']
-                    or row['previewed_live_name'] != row['current_name']):
-                error(409, 'Подключение изменилось после проверки. Проверьте соревнование и ключ заново.')
-            if reusable_live_token(row, payload.current_token):
-                # The agent already owns this token. Never expose a stored hash
-                # as a credential, and do not clear bound identity/last contact.
-                token = payload.current_token
-                conn.execute('DELETE FROM athlete_live_connect_tickets WHERE ticket_hash=?',
-                             (digest(payload.ticket),))
-                reused = True
-            else:
-                if row['current_hash'] and not payload.confirm_replace:
-                    error(409, 'Ключ уже подключён. Подтвердите его замену в SwimTab Sync.')
-                token = rotate_live_token(conn, row['publication_id'], row['expected_name'])
-                reused = False
-            panel_audit(conn, request, row['username'],
-                        'athletes.live.reuse' if reused else 'athletes.live.pair',
-                        '/' + row['publication_id'])
-        return {'token': token, 'publication_id': row['publication_id'],
-                'expected_name': row['expected_name'], 'reused': reused}
-
-    @app.post('/api/athletes/live/revoke')
-    def revoke_live_token(payload: LiveTarget, request: Request, user=Depends(admin), conn=Depends(connection)):
-        # Revocation remains possible if the publication was removed from the catalog.
-        with write_transaction(conn):
-            conn.execute('DELETE FROM athlete_live_tokens WHERE publication_id=?', (payload.publication_id,))
-            conn.execute('DELETE FROM athlete_live_connect_tickets WHERE publication_id=?', (payload.publication_id,))
-            panel_audit(conn, request, user['username'], 'athletes.live.revoke', '/' + payload.publication_id)
-        return {'revoked': True}
-
-    @app.get('/api/athletes/live/system-key')
-    def get_live_system_key(request: Request, user=Depends(admin), conn=Depends(connection)):
-        body_only_live_connect(request)
-        # Never return the stored hash or previously issued plaintext.
-        configured = conn.execute('SELECT 1 FROM athlete_live_system_key WHERE singleton=1').fetchone()
-        return {'configured': configured is not None}
-
-    @app.post('/api/athletes/live/system-key')
-    def rotate_live_system_key(request: Request, user=Depends(admin), conn=Depends(connection)):
-        body_only_live_connect(request)
-        token = secrets.token_urlsafe(32)
-        with write_transaction(conn):
-            conn.execute('''INSERT INTO athlete_live_system_key(singleton,token_hash,created_at)
-                VALUES(1,?,?) ON CONFLICT(singleton) DO UPDATE SET
-                token_hash=excluded.token_hash,created_at=excluded.created_at''',
-                         (digest(token), utc_now()))
-            # Global bindings belong to publications, not to the current
-            # secret. Intentional rotation leaves their identity checks intact.
-            panel_audit(conn, request, user['username'], 'athletes.live.system-key.rotate')
-        return {'token': token, 'configured': True}
-
-    @app.delete('/api/athletes/live/system-key')
-    def revoke_live_system_key(request: Request, user=Depends(admin), conn=Depends(connection)):
-        body_only_live_connect(request)
-        with write_transaction(conn):
-            conn.execute('DELETE FROM athlete_live_system_key WHERE singleton=1')
-            panel_audit(conn, request, user['username'], 'athletes.live.system-key.revoke')
-        return {'configured': False}
-
-    def live_auth_digest(request):
         auth = request.headers.get('Authorization', '')
         if not re.fullmatch(r'Bearer [A-Za-z0-9_-]{43}', auth):
-            error(401, 'Требуется ключ Live Info.')
-        return digest(auth[7:])
+            error(401, 'Войдите в SwimTab Sync.')
+        session_hash = digest(auth[7:])
+        user = conn.execute("""SELECT u.id,u.role,u.username FROM users u JOIN sync_sessions s ON s.user_id=u.id
+            WHERE s.token_hash=? AND s.expires_at>? AND u.active=1""",
+                            (session_hash, int(time.time()))).fetchone()
+        if user is None or not ftp_identity(user):
+            error(401, 'Войдите в SwimTab Sync заново.')
+        return user['username'], session_hash
 
-    def verified_global_key(conn, request):
-        key_hash = live_auth_digest(request)
-        configured = conn.execute('''SELECT 1 FROM athlete_live_system_key
-            WHERE singleton=1 AND token_hash=?''', (key_hash,)).fetchone()
-        if configured is None:
-            error(401, 'Общий ключ SwimTab Sync недействителен.')
-        return key_hash
+    @app.post('/api/athletes/live/logout')
+    def sync_logout(request: Request, conn=Depends(connection)):
+        with write_transaction(conn):
+            username, session_hash = sync_user(conn, request)
+            conn.execute("DELETE FROM sync_sessions WHERE token_hash=?", (session_hash,))
+            panel_audit(conn, request, username, 'sync.logout')
+        return {'ok': True}
 
-    @app.post('/api/athletes/live/key/check')
-    def check_live_global_key(request: Request, conn=Depends(connection)):
-        body_only_live_connect(request)
-        verified_global_key(conn, request)
-        return {'valid': True, 'scope': 'global'}
+    def sync_allowed(conn, username, publication_id):
+        try:
+            folder = publication_location(public_root, publication_id)
+            index = folder / 'index.html'
+            if index.is_symlink() or not index.is_file():
+                return False
+            for name in ('athletes.json', 'athletes.html'):
+                target = folder / name
+                if target.is_symlink():
+                    return False
+                operation = 'replace' if target.exists() else 'create'
+                if username != app.state.root_username and not check_access(conn, username, operation, f'/{publication_id}/{name}'):
+                    return False
+            return True
+        except (ValueError, OSError):
+            return False
 
-    def verified_live_token(conn, publication_id, request):
-        key_hash = live_auth_digest(request)
-        configured = conn.execute('''SELECT 1 FROM athlete_live_system_key
-            WHERE singleton=1 AND token_hash=?''', (key_hash,)).fetchone()
-        if configured is not None:
-            binding = conn.execute('''SELECT * FROM athlete_live_system_bindings
-                WHERE publication_id=?''', (publication_id,)).fetchone()
-            return 'global', binding
-        legacy = conn.execute('''SELECT * FROM athlete_live_tokens
-            WHERE publication_id=? AND token_hash=?''', (publication_id, key_hash)).fetchone()
-        if legacy is None:
-            error(401, 'Ключ Live Info недействителен для этой публикации.')
-        return 'legacy', legacy
+    def sync_catalog(conn, username, name=None, dates=None):
+        try:
+            with catalog_path.open('rb') as stream:
+                raw = stream.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                raise ValueError
+            data = json.loads(raw)
+            entries = data['competitions']
+            if data['schemaVersion'] != 1 or not isinstance(entries, list) or not all(map(valid_competition, entries)):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, OSError):
+            error(503, 'Каталог временно недоступен.')
+        return [item for item in entries if item['sessionDates']
+                and (name is None or (normalized_meet_name(item['title']) == normalized_meet_name(name)
+                                      and not dates.isdisjoint(item['sessionDates'])))
+                and sync_allowed(conn, username, item['id'])]
 
-    def validate_global_target(snapshot, publication):
-        # A system-wide token cannot choose an arbitrary source name. It is
-        # restricted to an existing catalog record with a known session date.
-        if normalized_meet_name(snapshot.meet.name) != normalized_meet_name(publication['title']):
+    @app.post('/api/athletes/live/catalog')
+    def sync_publications(request: Request, conn=Depends(connection)):
+        username, _ = sync_user(conn, request)
+        return {'competitions': [{k: item[k] for k in ('id', 'title', 'sessionDates', 'year')}
+                                 for item in sync_catalog(conn, username)]}
+
+    def verified_sync_target(conn, publication_id, request):
+        username, _ = sync_user(conn, request)
+        if not sync_allowed(conn, username, publication_id):
+            error(403, 'Нет прав на публикацию результатов.')
+        binding = conn.execute("SELECT * FROM athlete_live_system_bindings WHERE publication_id=?",
+                               (publication_id,)).fetchone()
+        return username, binding
+
+    def unique_target(conn, username, name, dates, publication_id):
+        matches = sync_catalog(conn, username, name, dates)
+        if len(matches) != 1 or matches[0]['id'] != publication_id:
+            error(409, 'Нет однозначного совпадения соревнования в доступном каталоге.')
+        return matches[0]
+
+    def validate_sync_target(snapshot, publication, manual_title):
+        if manual_title is not None:
+            if manual_title != publication['title']:
+                error(409, 'Выбранная публикация изменилась. Выберите её заново.')
+        elif normalized_meet_name(snapshot.meet.name) != normalized_meet_name(publication['title']):
             error(409, 'Название Live Info не совпадает с выбранным соревнованием каталога.')
         known_dates = set(publication.get('sessionDates') or [])
         if not known_dates:
-            error(409, 'Для общего ключа у соревнования должны быть даты в каталоге.')
+            error(409, 'У соревнования должны быть даты в каталоге.')
         validate_athlete_target(snapshot, publication)
 
-    def validate_global_heartbeat(binding, publication):
+    def validate_sync_heartbeat(binding, publication):
         # Heartbeat contains no source body; check the previously verified name
         # and dates against the current catalog instead of trusting an ID alone.
         if (not binding['expected_name']
@@ -823,84 +697,69 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
     def live_heartbeat(payload: LiveTarget, request: Request, conn=Depends(connection)):
         body_only_live_connect(request)
         with write_transaction(conn):
-            scope, token = verified_live_token(conn, payload.publication_id, request)
+            username, token = verified_sync_target(conn, payload.publication_id, request)
             publication = selected_publication(payload.publication_id)
             if token is None or not token['identity_hash']:
                 error(409, 'Сначала необходимо отправить полный снимок соревнования.')
-            if scope == 'global':
-                validate_global_heartbeat(token, publication)
+            validate_sync_heartbeat(token, publication)
+            if payload.manual_title is None:
+                unique_target(conn, username, token['expected_name'], set(json.loads(token['identity_dates'])),
+                              payload.publication_id)
+            elif payload.manual_title != publication['title']:
+                error(409, 'Выбранная публикация изменилась.')
             try:
                 stored = read_publication(public_root, payload.publication_id) or {}
                 page = publication_location(public_root, payload.publication_id) / 'athletes.html'
                 published = stored.get('source') == 'live-info' and page.is_file() and not page.is_symlink()
             except (ValueError, OSError):
                 error(503, 'Сохранённая модель временно недоступна.')
-            if scope == 'global':
-                conn.execute('UPDATE athlete_live_system_bindings SET last_seen_at=? WHERE publication_id=?',
-                             (utc_now(), payload.publication_id))
-            else:
-                conn.execute('UPDATE athlete_live_tokens SET last_seen_at=? WHERE publication_id=?',
-                             (utc_now(), payload.publication_id))
+            conn.execute('UPDATE athlete_live_system_bindings SET last_seen_at=? WHERE publication_id=?',
+                         (utc_now(), payload.publication_id))
         return {'published': published, 'revision': stored.get('revision') if published else '', 'changed': False}
 
     @app.post('/api/athletes/live/sync')
     def sync_live(payload: LiveSync, request: Request, conn=Depends(connection)):
         body_only_live_connect(request)
-        scope, token = verified_live_token(conn, payload.publication_id, request)
+        username, token = verified_sync_target(conn, payload.publication_id, request)
         publication = selected_publication(payload.publication_id)
         try:
             identity = live_identity(payload.resources)
             meet_number = live_meet_number(payload.resources)
-            expected_name = publication['title'] if scope == 'global' else token['expected_name']
-            if normalized_meet_name(payload.resources['/globals']['name']) != normalized_meet_name(expected_name):
-                error(409, 'Открыто другое соревнование. Отправка остановлена.')
+            source_name = normalized_meet_name(payload.resources['/globals']['name'])
+            if not source_name:
+                error(422, 'Не указано название Live Info.')
             with athlete_parse_slots:
                 snapshot = normalize_live_info(payload.resources)
                 standings, records = optional_tables(payload.resources)
                 snapshot = snapshot.model_copy(update={'standings': standings, 'records': records})
-            if scope == 'global':
-                validate_global_target(snapshot, publication)
-            else:
-                validate_athlete_target(snapshot, publication)
+            validate_sync_target(snapshot, publication, payload.manual_title)
             current_dates = {session.date.isoformat() for session in snapshot.sessions}
             with write_transaction(conn):
-                scope_now, token = verified_live_token(conn, payload.publication_id, request)
-                if scope_now != scope:
-                    error(401, 'Ключ Live Info был изменён. Повторите подключение.')
-                publication_now = selected_publication(payload.publication_id)
-                expected_name = publication_now['title'] if scope == 'global' else token['expected_name']
-                if (normalized_meet_name(snapshot.meet.name) != normalized_meet_name(expected_name)
+                username, token = verified_sync_target(conn, payload.publication_id, request)
+                publication_now = (selected_publication(payload.publication_id) if payload.manual_title is not None
+                                   else unique_target(conn, username, snapshot.meet.name, current_dates, payload.publication_id))
+                if (normalized_meet_name(snapshot.meet.name) != source_name
                         or live_identity(payload.resources) != identity
                         or normalized_meet_name(snapshot.meet.city) != normalized_meet_name(payload.resources['/globals'].get('city'))):
                     error(409, 'Открыто другое соревнование. Отправка остановлена.')
-                if scope == 'global':
-                    validate_global_target(snapshot, publication_now)
-                else:
-                    validate_athlete_target(snapshot, publication_now)
+                validate_sync_target(snapshot, publication_now, payload.manual_title)
                 if token is not None:
                     verified_live_identity(token, payload.resources, identity, meet_number, current_dates,
                                            public_root, payload.publication_id)
                 path, envelope, changed = publish_snapshot(public_root, payload.publication_id, snapshot, 'live-info')
-                if scope == 'global':
-                    conn.execute('''INSERT INTO athlete_live_system_bindings
-                        (publication_id,identity_hash,expected_name,identity_number,identity_dates,created_at,last_seen_at)
-                        VALUES(?,?,?,?,?,?,?)
-                        ON CONFLICT(publication_id) DO UPDATE SET
-                        identity_hash=excluded.identity_hash,
-                        expected_name=excluded.expected_name,
-                        identity_number=CASE WHEN excluded.identity_number=''
-                            THEN athlete_live_system_bindings.identity_number ELSE excluded.identity_number END,
-                        identity_dates=excluded.identity_dates,last_seen_at=excluded.last_seen_at''',
-                                 (payload.publication_id, identity, snapshot.meet.name, meet_number,
-                                  json.dumps(sorted(current_dates)), utc_now(), utc_now()))
-                else:
-                    conn.execute('''UPDATE athlete_live_tokens SET identity_hash=?,
-                        identity_number=CASE WHEN ?='' THEN identity_number ELSE ? END,
-                        identity_dates=?,last_seen_at=? WHERE publication_id=?''',
-                                 (identity, meet_number, meet_number,
-                                  json.dumps(sorted(current_dates)), utc_now(), payload.publication_id))
+                conn.execute('''INSERT INTO athlete_live_system_bindings
+                    (publication_id,identity_hash,expected_name,identity_number,identity_dates,created_at,last_seen_at)
+                    VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(publication_id) DO UPDATE SET
+                    identity_hash=excluded.identity_hash,
+                    expected_name=excluded.expected_name,
+                    identity_number=CASE WHEN excluded.identity_number=''
+                        THEN athlete_live_system_bindings.identity_number ELSE excluded.identity_number END,
+                    identity_dates=excluded.identity_dates,last_seen_at=excluded.last_seen_at''',
+                             (payload.publication_id, identity, publication_now['title'], meet_number,
+                              json.dumps(sorted(current_dates)), utc_now(), utc_now()))
                 if changed:
-                    panel_audit(conn, request, 'live-info', 'athletes.live.sync', path,
+                    panel_audit(conn, request, username, 'athletes.live.sync', path,
                                 detail=envelope['revision'])
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             error(422, 'Некорректные данные Live Info. Проверьте источник.')
@@ -914,8 +773,7 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
         conn.execute("SELECT id FROM users LIMIT 1").fetchone()
         return {"status": "ok"}
 
-    @app.post("/api/auth/login")
-    def login(payload: Login, request: Request, response: Response, conn=Depends(connection)):
+    def verify_login(payload, request, conn, *, ftp):
         username = payload.username.strip()
         now = int(time.time())
         buckets = [("ip:" + digest(request_ip(request)), 60), ("account:" + digest(username.casefold()), 8)]
@@ -927,11 +785,17 @@ def create_app(db_path=None, public_root=None, catalog_path=None, secure_cookie=
             conn.executemany("INSERT INTO login_attempts(bucket,attempted_at) VALUES(?,?)",
                              [(b, now) for b, _ in buckets])
         user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-        eligible = user is not None and user["active"] and user["role"] != "ftp"
+        eligible = user is not None and user["active"] and (ftp_identity(user) if ftp else user["role"] != "ftp")
         valid = password_work(verify_password, user["password_hash"] if eligible else app.state.dummy_hash, payload.password)
         if not (eligible and valid):
             panel_audit(conn, request, username, "login", allowed=False, detail="Invalid credentials")
             error(401, "Invalid credentials")
+        return user, buckets
+
+    @app.post("/api/auth/login")
+    def login(payload: Login, request: Request, response: Response, conn=Depends(connection)):
+        user, buckets = verify_login(payload, request, conn, ftp=False)
+        now = int(time.time())
         token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with write_transaction(conn):
             # A concurrent password reset/deactivation must not mint a stale session.

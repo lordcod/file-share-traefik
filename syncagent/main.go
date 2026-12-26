@@ -44,8 +44,9 @@ type sendReceipt struct {
 }
 
 type sender struct {
-	client   *http.Client
-	endpoint string
+	manualTitle string
+	client      *http.Client
+	endpoint    string
 }
 
 // Only known, machine-readable server validation codes may influence the
@@ -78,7 +79,11 @@ func newSender(endpoint string) sender {
 }
 
 func (s sender) Send(ctx context.Context, publicationID, token string, resources map[string]json.RawMessage) (sendReceipt, error) {
-	body, err := json.Marshal(map[string]any{"publication_id": publicationID, "resources": resources})
+	payload := map[string]any{"publication_id": publicationID, "resources": resources}
+	if s.manualTitle != "" {
+		payload["manual_title"] = s.manualTitle
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return sendReceipt{}, &sendError{message: "Неверный формат данных Live Info."}
 	}
@@ -89,46 +94,15 @@ func (s sender) Send(ctx context.Context, publicationID, token string, resources
 }
 
 func (s sender) Heartbeat(ctx context.Context, publicationID, token string) (sendReceipt, error) {
-	body, err := json.Marshal(map[string]string{"publication_id": publicationID})
+	payload := map[string]string{"publication_id": publicationID}
+	if s.manualTitle != "" {
+		payload["manual_title"] = s.manualTitle
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return sendReceipt{}, &sendError{message: "Неверная публикация."}
 	}
 	return s.request(ctx, strings.TrimSuffix(s.endpoint, "/sync")+"/heartbeat", token, body, true)
-}
-
-// Validate the installation-wide key without publishing or selecting a meet.
-// The server must explicitly confirm the global scope; a legacy publication
-// key must never be treated as an installation-wide authorization.
-func (s sender) CheckGlobalKey(ctx context.Context, token string) error {
-	if !tokenPattern.MatchString(token) {
-		return errors.New("Введите общий ключ SwimTab из системных параметров панели.")
-	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	endpoint := strings.TrimSuffix(s.endpoint, "/sync") + "/key/check"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader("{}"))
-	if err != nil {
-		return errors.New("Не удалось проверить общий ключ.")
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return errors.New("Не удалось связаться с SwimTab. Повторите проверку ключа.")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return errors.New("Общий ключ недействителен. Проверьте его в системных параметрах панели.")
-	}
-	var result struct {
-		Valid bool   `json:"valid"`
-		Scope string `json:"scope"`
-	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) != nil || !result.Valid || result.Scope != "global" {
-		return errors.New("Сервер не подтвердил общий ключ. Сохранённое подключение не изменено.")
-	}
-	return nil
 }
 
 func (s sender) request(ctx context.Context, endpoint, token string, body []byte, heartbeat bool) (sendReceipt, error) {
@@ -146,9 +120,11 @@ func (s sender) request(ctx context.Context, endpoint, token string, body []byte
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
-		return sendReceipt{}, &sendError{code: resp.StatusCode, message: "Ключ недействителен для этой публикации. Создайте новый ключ в панели."}
+		return sendReceipt{}, &sendError{code: resp.StatusCode, message: "Сеанс завершён. Войдите снова."}
+	case resp.StatusCode == http.StatusForbidden:
+		return sendReceipt{}, &sendError{code: 403, message: "Нет прав FTP на публикацию. Проверьте доступ."}
 	case resp.StatusCode == http.StatusConflict:
-		return sendReceipt{}, &sendError{code: resp.StatusCode, message: "Сервер отклонил привязку соревнования. Проверьте публикацию и ключ."}
+		return sendReceipt{}, &sendError{code: resp.StatusCode, message: "Сервер отклонил привязку соревнования. Проверьте название и даты."}
 	case resp.StatusCode >= 500 || resp.StatusCode == 429 || resp.StatusCode == 408:
 		return sendReceipt{}, &sendError{code: resp.StatusCode, retry: true, message: fmt.Sprintf("Сервер временно недоступен (HTTP %d).", resp.StatusCode)}
 	case resp.StatusCode == http.StatusUnprocessableEntity:
@@ -189,9 +165,17 @@ func inspectCLI(ctx context.Context, base string) error {
 	if err != nil {
 		return fmt.Errorf("не удалось обнаружить Live Info: %w", err)
 	}
-	entries, err := FetchCatalog(ctx, catalogURL)
+	store, err := platformGlobalStore()
+	if err != nil || store == nil {
+		return errors.New("Войдите в SwimTab Sync на Windows.")
+	}
+	session, err := store.Load()
+	if err != nil || session == nil || session.Username == "" {
+		return errors.New("Войдите в SwimTab Sync.")
+	}
+	entries, err := newSender(syncURL).allowedCatalog(ctx, session.Token)
 	if err != nil {
-		return fmt.Errorf("не удалось загрузить каталог: %w", err)
+		return err
 	}
 	matches := MatchCatalog(identity, entries)
 	enc := json.NewEncoder(os.Stdout)
@@ -222,21 +206,6 @@ func openUI() error {
 }
 
 func run() error {
-	// Retain compatibility with old launch links. Current Panel opens the
-	// regular loopback browser URL; no protocol registration is necessary.
-	// Never include the raw argument in errors or command output.
-	var connectTicket string
-	if len(os.Args) > 1 && strings.HasPrefix(strings.ToLower(os.Args[1]), "swimtab-sync:") {
-		if len(os.Args) != 2 {
-			return ErrInvalidConnectURI
-		}
-		var err error
-		connectTicket, err = ParseConnectURI(os.Args[1])
-		if err != nil {
-			return err
-		}
-		os.Args = os.Args[:1]
-	}
 	inspect := flag.Bool("inspect", false, "обнаружить соревнование и вывести каталог без публикации")
 	installerStop := flag.Bool("installer-stop", false, "штатное завершение работающего Sync перед обновлением")
 	installerCheck := flag.Bool("installer-check", false, "проверка работающего Sync перед установкой")
@@ -272,9 +241,6 @@ func run() error {
 	listener, err := net.Listen("tcp4", uiAddress)
 	if err != nil {
 		if existingAgent() {
-			if connectTicket != "" {
-				return OpenConnectUI(connectTicket)
-			}
 			if *noOpen {
 				return nil
 			}
@@ -292,16 +258,16 @@ func run() error {
 	}
 	remote := newSender(syncURL)
 	agent, err := newAgent(source, agentDeps{
-		inspect: Inspect, catalog: func(ctx context.Context) ([]CatalogEntry, error) { return FetchCatalog(ctx, catalogURL) },
-		match: MatchCatalog, collect: Collect, send: remote.Send, heartbeat: remote.Heartbeat,
+		inspect: Inspect,
+		match:   MatchCatalog, collect: Collect, send: remote.Send, heartbeat: remote.Heartbeat,
 		preflight: func(ctx context.Context, source string, expected MeetIdentity) error {
 			_, _, err := Collect(ctx, source, expected)
 			return err
 		},
-		previewConnect: remote.PreviewConnect, claimConnect: remote.ClaimConnect,
-		store: store, startup: startup, startupOn: startupOn,
-		globalStore: globalStore, checkGlobalKey: remote.CheckGlobalKey,
-		interval: syncInterval, maxBackoff: maxBackoff,
+		account: &remote,
+		store:   store, startup: startup, startupOn: startupOn,
+		globalStore: globalStore,
+		interval:    syncInterval, maxBackoff: maxBackoff,
 	}, cancel)
 	if err != nil {
 		return err
@@ -318,12 +284,7 @@ func run() error {
 	} else if trayCleanup != nil {
 		defer trayCleanup()
 	}
-	// An explicit launch for a publication must not silently resume an older
-	// target. The ticket will be previewed, then the organizer chooses Start.
-	if connectTicket == "" {
-		agent.resumeSaved()
-	}
-	go WatchAgent(ctx, agent, WatchOptions{AllowResume: connectTicket == ""})
+	go WatchAgent(ctx, agent, WatchOptions{AllowResume: true})
 	go updates.run()
 	go func() {
 		<-ctx.Done()
@@ -333,13 +294,8 @@ func run() error {
 		_ = server.Shutdown(shutdown)
 	}()
 	fmt.Println("SwimTab Live Info: http://" + uiAddress + "/")
-	if !*noOpen || connectTicket != "" {
-		var err error
-		if connectTicket != "" {
-			err = OpenConnectUI(connectTicket)
-		} else {
-			err = openUI()
-		}
+	if !*noOpen {
+		err := openUI()
 		if err != nil {
 			showLaunchError("Не удалось открыть браузер. Откройте http://" + uiAddress + "/ вручную.")
 		}

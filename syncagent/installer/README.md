@@ -1,6 +1,6 @@
 # SwimTab Sync installer (Windows, per-user)
 
-The source of the Windows installer is [`SwimTab-Sync.iss`](SwimTab-Sync.iss). **Version 0.2.6** is the default parameter (for automatic updates from 0.2.5); the fixed `AppId` is `{B9BEB9A6-3344-4B5E-9E2B-9B9A7F2D64C1}`. Keep the AppId unchanged across future versions or Windows will create a second Installed Apps entry.
+The source of the Windows installer is [`SwimTab-Sync.iss`](SwimTab-Sync.iss). **Version 0.3.0** is the default parameter (for automatic updates from 0.2.5); the fixed `AppId` is `{B9BEB9A6-3344-4B5E-9E2B-9B9A7F2D64C1}`. Keep the AppId unchanged across future versions or Windows will create a second Installed Apps entry.
 
 ## Build — isolated Windows CI, not a production workstation
 
@@ -8,13 +8,13 @@ Install Inno Setup 6 on a disposable Windows runner. Build the Windows x64 Go bi
 
 ```powershell
 & 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' `
-  '/DAppVersion=0.2.6' `
+  '/DAppVersion=0.3.0' `
   '/DSourceExe=C:\build\syncagent\SwimTab-Sync.exe' `
   '/DOutputDir=C:\artifacts' `
   'syncagent\installer\SwimTab-Sync.iss'
 ```
 
-Or run `syncagent/installer/build.ps1 -Version 0.2.6 -SourceExe C:\build\syncagent\SwimTab-Sync.exe -OutputDir C:\artifacts`. The output is **`SwimTab-Sync-Setup.exe`**, a stable filename. Compilation does not install, write the registry, close applications, create autostart, or change any competition. The embedded Go `agentVersion` must match Inno `AppVersion`. The local development machine did not have ISCC.exe; validation must include an actual compilation in CI before distribution.
+Or run `syncagent/installer/build.ps1 -Version 0.3.0 -SourceExe C:\build\syncagent\SwimTab-Sync.exe -OutputDir C:\artifacts`. The output is **`SwimTab-Sync-Setup.exe`**, a stable filename. Compilation does not install, write the registry, close applications, create autostart, or change any competition. The embedded Go `agentVersion` must match Inno `AppVersion`. The local development machine did not have ISCC.exe; validation must include an actual compilation in CI before distribution.
 
 Run the source-only checks with `python syncagent/installer/test_installer.py`; they do not execute installer code or access the registry. The source-only tests do **not** substitute for ISCC compilation and clean-VM installation/uninstallation tests.
 

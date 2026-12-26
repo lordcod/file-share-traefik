@@ -62,19 +62,23 @@ def main():
                 login = client.post('/api/auth/login', json={'username': 'sync-e2e-local-admin', 'password': 'synthetic-only-password'})
                 assert login.status_code == 200, 'Fixture login failed'
                 client.headers['X-CSRF-Token'] = login.json()['csrf_token']
-                issued = client.post('/api/athletes/live/connect', json={'publication_id': publication})
-                assert issued.status_code == 200, 'Fixture ticket issue failed'
-                assert not (folder / 'athletes.json').exists(), 'Ticket issue must not publish'
+                user = client.post('/api/users', json={'username': 'sync_fixture', 'display_name': 'Sync fixture'})
+                assert user.status_code == 201
+                rule = client.post('/api/rules', json={
+                    'user_id': user.json()['id'], 'scope_prefix': '/' + publication, 'pattern': '^/.*$',
+                    'permissions': {'create': True, 'replace': True, 'mkdir': False, 'delete': False, 'rename': False}})
+                assert rule.status_code == 201
+                assert not (folder / 'athletes.json').exists()
                 subprocess.run(['go', 'test', '-run', '^TestConnectEndToEnd$', '-count=1', '-v'], cwd=ROOT / 'syncagent', check=True, timeout=90,
                                env={**os.environ, 'SWIMTAB_E2E_API': base, 'SWIMTAB_E2E_FIXTURE': str(fixture),
-                                    'SWIMTAB_E2E_TICKET': issued.json()['ticket'], 'SWIMTAB_E2E_PUBLICATION': publication})
+                                    'SWIMTAB_E2E_PASSWORD': user.json()['password'], 'SWIMTAB_E2E_PUBLICATION': publication})
                 saved = json.loads((folder / 'athletes.json').read_text(encoding='utf-8'))
                 assert saved['source'] == 'live-info'
                 assert any(start.get('result') == '29.87' for start in saved['snapshot']['starts']), 'Changed result not published'
                 assert (folder / 'index.html').read_bytes() == original
                 status = client.get('/api/athletes/status', params={'publication_id': publication}).json()
                 assert status['live_bound'] and status['published'] and status['revision'] == saved['revision']
-                print('End-to-end: native Go collection -> preview/claim -> real FastAPI -> first and changed snapshot PASS')
+                print('End-to-end: native Go collection -> FTP account -> real FastAPI -> first and changed snapshot PASS')
         finally:
             server.should_exit = True
             thread.join(timeout=10)

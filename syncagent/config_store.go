@@ -39,8 +39,13 @@ type configStore struct {
 }
 
 type globalCredential struct {
-	Token string
-	ID    string
+	Manual                bool
+	ManualID, ManualTitle string
+	ManualMeet            MeetIdentity
+	Source                string
+	Username              string
+	Token                 string
+	ID                    string
 }
 
 func (g globalCredential) valid() bool {
