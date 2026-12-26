@@ -26,7 +26,7 @@ class InstallerSafetyTests(unittest.TestCase):
             "AppId={{B9BEB9A6-3344-4B5E-9E2B-9B9A7F2D64C1}",
             "PrivilegesRequired=lowest",
             r"DefaultDirName={localappdata}\Programs\SwimTab Sync",
-            "OutputBaseFilename=SwimTab-Sync-Setup",
+            "OutputBaseFilename=SwimTab-Sync-Setup-{#AppVersion}",
             "Uninstallable=yes",
             "CreateUninstallRegKey=yes",
             "CloseApplications=no",
@@ -34,7 +34,7 @@ class InstallerSafetyTests(unittest.TestCase):
             "UsePreviousTasks=no",
         ):
             self.assertIn(directive, setup)
-        self.assertIn('#define AppVersion "0.3.0"', SCRIPT)
+        self.assertIn('#ifndef AppVersion', SCRIPT)
         self.assertIn('#ifndef SourceExe', SCRIPT)
         self.assertIn('#ifndef OutputDir', SCRIPT)
         self.assertIn('MessagesFile: "compiler:Languages\\Russian.isl"', section("Languages"))

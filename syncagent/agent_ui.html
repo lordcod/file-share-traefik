@@ -3,13 +3,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SwimTab Sync</title>
+<link rel="icon" href="/favicon.ico">
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#f3f6fa;color:#152f49;font:15px/1.48 "Segoe UI",Arial,sans-serif}
 main{max-width:650px;margin:clamp(22px,8vh,98px) auto;padding:0 16px}
 header,footer,.line,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 header{margin-bottom:22px}
-.logo{font-size:22px;font-weight:750;letter-spacing:-.8px;color:#1261b6}
+.logo{display:flex;align-items:center;gap:5px;font-size:22px;font-weight:750;letter-spacing:-.8px;color:#1261b6}
 .logo span{color:#264866;font-weight:500}
 button,select{font:inherit;color:#125da4;background:transparent;border:0;border-radius:9px;padding:10px 12px;cursor:pointer;min-height:44px}
 button:hover,select:hover{background:#e5effa}
@@ -60,7 +61,7 @@ details button{margin-top:6px}
 </style>
 <body>
 <main>
-<header><div class="logo">SwimTab <span>Sync</span></div><button id="settings">Настройки</button></header>
+<header><div class="logo"><img src="/favicon.ico" width="32" height="32" alt="">SwimTab <span>Sync</span></div><button id="settings">Настройки</button></header>
 <p id="error" class="alert" role="alert"></p>
 <p id="configError" class="alert" role="alert"></p>
 <article id="login" hidden>
@@ -104,8 +105,7 @@ details button{margin-top:6px}
   <p id="updateVersion" class="muted">Проверяем версию…</p>
   <p id="updateMessage" class="muted" role="status"></p>
   <div class="actions" id="updateActions" hidden><button id="checkUpdate" type="button">Проверить обновления</button><button id="installUpdate" type="button" class="primary" hidden>Установить обновление</button></div>
-  <label class="check" id="autoUpdateOption" hidden><input id="autoUpdate" type="checkbox"> Автоматически устанавливать обновления</label>
-  <p id="autoUpdateHint" class="muted" hidden>Обновления устанавливаются только когда Sync не передаёт данные. Подключение сохраняется.</p>
+  <p id="autoUpdateHint" class="muted" hidden>Sync обновляется автоматически. Проверка при запуске и каждые 6 часов. Во время передачи данных установка откладывается.</p>
 </div>
 </details>
 <button id="exit">Завершить приложение</button>
@@ -194,7 +194,11 @@ function render(s){
  $("disarm").hidden=running||!s.ResumeEnabled;
  $("disarm").disabled=locked;
  $("foot").textContent=running?"Вкладку можно закрыть. Sync продолжит работу в фоне.":s.ResumeEnabled?"Автовозобновление включено.":"";
- if(disconnected||exited){
+ if(!exited&&(s.Updating||(disconnected&&updateState?.Installing))){
+  $("state").textContent="Обновляем SwimTab Sync";
+  $("hint").textContent="После перезапуска страница обновится автоматически.";
+  b.hidden=true;$("foot").textContent="";
+ }else if(disconnected||exited){
   $("state").textContent=exited?"Sync завершил работу":"Нет связи с Sync";
   $("hint").textContent=exited?"Вкладку можно закрыть.":"Текущий статус неизвестен.";
   b.hidden=true;$("foot").textContent="";
@@ -246,18 +250,16 @@ $("detect").onclick=()=>action("/detect",{Source:$("source").value});
 $("startup").onchange=()=>action("/startup",{Enabled:$("startup").checked});
 $("exit").onclick=()=>{if(confirm("Завершить Sync? Передача прекратится до запуска программы."))action("/exit")};
 function renderUpdates(next){
-  if(updateState?.Installing&&updateState.Version&&next.Version!==updateState.Version){location.reload();return}
+  if(updateState?.Version&&next.Version&&next.Version!==updateState.Version){location.reload();return}
   updateState=next;
-  $("updateVersion").textContent="Версия "+(next.Version||"—")+(next.AvailableVersion?" · доступна "+next.AvailableVersion:"");
-  $("updateMessage").textContent=next.Message||"";
+  $("updateVersion").textContent="Версия "+(next.Version||"—")+(next.AvailableVersion?", доступна "+next.AvailableVersion:"");
+  $("updateMessage").textContent=next.AvailableVersion&&!next.CanInstall&&!next.Installing&&!next.Checking&&state&&active(state)
+    ?"Обновление установится после остановки синхронизации.":next.Message||"";
   $("updateActions").hidden=!next.Installed;
   $("checkUpdate").disabled=updateBusy||next.Checking||next.Installing;
   $("installUpdate").hidden=!next.AvailableVersion;
   $("installUpdate").disabled=updateBusy||!next.CanInstall;
-  $("autoUpdateOption").hidden=!next.Installed;
   $("autoUpdateHint").hidden=!next.Installed;
-  if(!updateBusy)$("autoUpdate").checked=!!next.AutoEnabled;
-  $("autoUpdate").disabled=updateBusy||next.Installing;
   controls();
 }
 async function refreshUpdates(){
@@ -274,7 +276,6 @@ async function updateAction(path,body){
 }
 $("checkUpdate").addEventListener("click",()=>updateAction("/updates/check",{}));
 $("installUpdate").addEventListener("click",()=>{if(confirm("Установить новую версию SwimTab Sync? Программа перезапустится, сохранённое подключение останется."))updateAction("/updates/install",{Confirmed:true})});
-$("autoUpdate").addEventListener("change",()=>updateAction("/updates/auto",{Enabled:$("autoUpdate").checked}));
 refresh();
 refreshUpdates();
 setInterval(refresh,1500);

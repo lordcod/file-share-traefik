@@ -1,7 +1,7 @@
 ﻿; SwimTab Sync — Inno Setup 6, current-user-only installer.
 ; Build (no installation/registry writes during compilation):
-; ISCC.exe /DAppVersion=0.3.0 /DSourceExe="C:\build\SwimTab-Sync.exe" /DOutputDir="C:\artifacts" SwimTab-Sync.iss
-; Result: SwimTab-Sync-Setup.exe (stable download filename).
+; ISCC.exe /DAppVersion=0.3.1 /DSourceExe="C:\build\SwimTab-Sync.exe" /DOutputDir="C:\artifacts" SwimTab-Sync.iss
+; Result: SwimTab-Sync-Setup-0.3.1.exe.
 ;
 ; Updating or uninstalling a running agent NEVER force-kills it. With clear
 ; consent, the bundled EXE's --installer-stop performs a graceful local exit.
@@ -10,7 +10,7 @@
 ; migrated, deleted or modified by this script.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #error Pass AppVersion via installer/build.ps1
 #endif
 #ifndef SourceExe
   #define SourceExe "..\SwimTab-Sync.exe"
@@ -38,9 +38,15 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 WizardStyle=modern
 MinVersion=10.0
-ArchitecturesAllowed=x64
+ArchitecturesAllowed=x64os
 OutputDir={#OutputDir}
-OutputBaseFilename=SwimTab-Sync-Setup
+OutputBaseFilename=SwimTab-Sync-Setup-{#AppVersion}
+SetupIconFile=..\winres\sync.ico
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductVersion={#AppVersion}.0
+VersionInfoProductName={#AppName}
+VersionInfoDescription={#AppName} {#AppVersion} Setup
+VersionInfoCompany=SwimTab
 Compression=lzma2
 SolidCompression=yes
 CloseApplications=no

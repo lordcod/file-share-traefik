@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,9 +24,10 @@ import (
 	"time"
 )
 
-// Inject with -ldflags '-X main.agentVersion=0.3.0' when packaging releases.
-// The version embedded into the Go EXE MUST equal the Inno AppVersion.
-var agentVersion = "0.3.0"
+//go:embed VERSION
+var versionFile string
+
+var agentVersion = strings.TrimSpace(versionFile)
 
 const (
 	updateReleasesAPI         = "https://api.github.com/repos/lordcod/file-share-traefik/releases?per_page=100"
@@ -383,12 +385,9 @@ func (pkg VerifiedUpdate) Cleanup() error {
 	return os.Remove(pkg.dir)
 }
 
-// InstallVerifiedUpdate is the only executable-launch path. It must be called
-// after explicit user confirmation or a previously saved auto-update opt-in;
-// the background update check itself must NEVER launch an installer. It
-// ensures the app is installed, not actively synchronizing, and the private
-// downloaded installer is still intact. Installer-stop has separate consent
-// only for this idle/confirmed case and preserves saved DPAPI pairing.
+// InstallVerifiedUpdate accepts either a confirmed manual request or the
+// installed client's automatic update policy. Both paths require an idle
+// agent and a verified installer from the official release.
 func InstallVerifiedUpdate(ctx context.Context, a *agent, pkg VerifiedUpdate, confirmed bool) error {
 	return installVerifiedUpdateWith(ctx, a, pkg, confirmed, UpdateInstalled, launchVerifiedUpdateInstaller)
 }

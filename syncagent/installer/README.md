@@ -1,20 +1,12 @@
 # SwimTab Sync installer (Windows, per-user)
 
-The source of the Windows installer is [`SwimTab-Sync.iss`](SwimTab-Sync.iss). **Version 0.3.0** is the default parameter (for automatic updates from 0.2.5); the fixed `AppId` is `{B9BEB9A6-3344-4B5E-9E2B-9B9A7F2D64C1}`. Keep the AppId unchanged across future versions or Windows will create a second Installed Apps entry.
+The source of the Windows installer is [`SwimTab-Sync.iss`](SwimTab-Sync.iss). **Version 0.3.1** is the default parameter (for automatic updates from 0.2.5); the fixed `AppId` is `{B9BEB9A6-3344-4B5E-9E2B-9B9A7F2D64C1}`. Keep the AppId unchanged across future versions or Windows will create a second Installed Apps entry.
 
-## Build — isolated Windows CI, not a production workstation
+## Windows build
 
-Install Inno Setup 6 on a disposable Windows runner. Build the Windows x64 Go binary from `syncagent/` with `CGO_ENABLED=0`, `GOOS=windows`, `GOARCH=amd64`, and `go build -trimpath -ldflags '-s -w -H windowsgui' -o SwimTab-Sync.exe .`. The versioned installer builds from that exact EXE; don't bundle an old portable build without `--installer-check` and `--installer-stop` support.
+From the repository root, run `./syncagent/build.ps1` with Go and Inno Setup 6.3 or later installed. The script reads `syncagent/VERSION` and writes the two files to `syncagent/installer/output`.
 
-```powershell
-& 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' `
-  '/DAppVersion=0.3.0' `
-  '/DSourceExe=C:\build\syncagent\SwimTab-Sync.exe' `
-  '/DOutputDir=C:\artifacts' `
-  'syncagent\installer\SwimTab-Sync.iss'
-```
-
-Or run `syncagent/installer/build.ps1 -Version 0.3.0 -SourceExe C:\build\syncagent\SwimTab-Sync.exe -OutputDir C:\artifacts`. The output is **`SwimTab-Sync-Setup.exe`**, a stable filename. Compilation does not install, write the registry, close applications, create autostart, or change any competition. The embedded Go `agentVersion` must match Inno `AppVersion`. The local development machine did not have ISCC.exe; validation must include an actual compilation in CI before distribution.
+Attach both identical files to the stable GitHub release tagged `swimtab-sync-v0.3.1`. Link to `SwimTab-Sync-Setup-0.3.1.exe` for manual downloads. The updater requires the exact asset name `SwimTab-Sync-Setup.exe`. If signing the installer, sign the versioned file before copying it to the stable name.
 
 Run the source-only checks with `python syncagent/installer/test_installer.py`; they do not execute installer code or access the registry. The source-only tests do **not** substitute for ISCC compilation and clean-VM installation/uninstallation tests.
 

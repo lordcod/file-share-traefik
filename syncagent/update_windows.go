@@ -77,7 +77,7 @@ func readUpdateRegString(key syscall.Handle, name string) (string, error) {
 // The installer is a separately verified Inno package. No command shell,
 // powershell, arbitrary arguments, process killing or direct EXE replacement.
 // /ALLOWSTOPAGENT is safe here ONLY because InstallVerifiedUpdate has already
-// confirmed explicit consent and reserved the idle agent's UI state.
+// authorized this update and reserved the idle agent's UI state.
 func launchVerifiedUpdateInstaller(ctx context.Context, setupPath string) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -18,6 +18,9 @@ import (
 //go:embed agent_ui.html
 var agentHTML string
 
+//go:embed winres/sync.ico
+var syncIcon []byte
+
 type agentDeps struct {
 	account *sender
 	inspect func(context.Context, string) (MeetIdentity, error)
@@ -909,7 +912,7 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+a.csrf+"'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'nonce-"+a.csrf+"'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
 	origin := "http://" + uiAddress
 	// Permit only a top-level navigation to the harmless HTML page from the panel.
 	// Cross-site API reads and all cross-site POST requests remain forbidden.
@@ -923,6 +926,9 @@ func (a *agent) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = io.WriteString(w, strings.ReplaceAll(agentHTML, "__CSRF__", a.csrf))
+		case "/favicon.ico":
+			w.Header().Set("Content-Type", "image/x-icon")
+			_, _ = w.Write(syncIcon)
 		case "/state":
 			jsonResponse(w, 200, a.snapshot())
 		case "/health":

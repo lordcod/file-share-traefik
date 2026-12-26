@@ -2,11 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +12,8 @@ import (
 // Updating the program is independent of the publication, source and key.
 // This controller never accepts a download URL or an executable path from UI.
 type updateUIState struct {
-	Version, AvailableVersion, Message, LastChecked          string
-	Installed, AutoEnabled, Checking, Installing, CanInstall bool
+	Version, AvailableVersion, Message, LastChecked string
+	Installed, Checking, Installing, CanInstall     bool
 }
 
 type updateController struct {
@@ -26,59 +23,16 @@ type updateController struct {
 	state     updateUIState
 	available *UpdateInfo
 	attempted string
-	prefsPath string
 	check     func(context.Context) (*UpdateInfo, error)
 	download  func(context.Context, UpdateInfo) (VerifiedUpdate, error)
 	install   func(context.Context, *agent, VerifiedUpdate, bool) error
 }
 
-func updatePreferencesPath() string {
-	root := os.Getenv("LOCALAPPDATA")
-	if root == "" || !filepath.IsAbs(root) {
-		return ""
-	}
-	return filepath.Join(root, "SwimTab", "LiveInfo", "updates.json")
-}
-
-func loadAutoUpdate(path string) bool {
-	if path == "" {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	var prefs struct{ Enabled bool }
-	return err == nil && len(data) <= 1024 && json.Unmarshal(data, &prefs) == nil && prefs.Enabled
-}
-
-func saveAutoUpdate(path string, enabled bool) error {
-	if path == "" {
-		return errors.New("Не удалось определить папку настроек обновления.")
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), "updates-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err = json.NewEncoder(f).Encode(struct{ Enabled bool }{enabled}); err == nil {
-		err = f.Sync()
-	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
-}
-
 func newUpdateController(ctx context.Context, a *agent) *updateController {
 	installed := UpdateInstalled()
-	path := updatePreferencesPath()
-	u := &updateController{ctx: ctx, agent: a, prefsPath: path,
+	u := &updateController{ctx: ctx, agent: a,
 		check: CheckUpdate, download: DownloadVerifiedUpdate, install: InstallVerifiedUpdate,
-		state: updateUIState{Version: agentVersion, Installed: installed, AutoEnabled: installed && loadAutoUpdate(path)}}
+		state: updateUIState{Version: agentVersion, Installed: installed}}
 	if !installed {
 		u.state.Message = "Автообновление доступно для программы, установленной через SwimTab Sync Setup."
 	}
@@ -150,9 +104,12 @@ func (u *updateController) beginCheck() {
 		if err != nil {
 			u.available = nil
 			u.state.AvailableVersion = ""
-			u.state.Message = "Не удалось проверить обновление. Повторите попытку."
+			u.state.Message = "Не удалось проверить обновления. Sync повторит проверку автоматически."
 			return
 		}
+		// Retry a failed installation on the next successful release check,
+		// not on every 30-second idle tick.
+		u.attempted = ""
 		u.available = info
 		if info == nil {
 			u.state.AvailableVersion = ""
@@ -160,7 +117,7 @@ func (u *updateController) beginCheck() {
 			return
 		}
 		u.state.AvailableVersion = info.Version
-		u.state.Message = "Доступно обновление SwimTab Sync."
+		u.state.Message = "Новая версия установится автоматически, когда Sync будет свободен."
 	}()
 }
 
@@ -173,7 +130,7 @@ func (u *updateController) beginInstall(auto bool) error {
 		u.mu.Unlock()
 		return errors.New("Нет готового обновления.")
 	}
-	if auto && (!u.state.AutoEnabled || u.attempted == u.available.Version) {
+	if auto && u.attempted == u.available.Version {
 		u.mu.Unlock()
 		return nil
 	}
@@ -210,7 +167,7 @@ func (u *updateController) beginInstall(auto bool) error {
 				u.state.Message = "Синхронизация началась. Обновление отложено."
 				return
 			}
-			u.state.Message = "Обновление не установлено. Проверьте состояние программы и повторите попытку."
+			u.state.Message = "Не удалось установить обновление. Sync повторит попытку после следующей проверки."
 			return
 		}
 		u.state.Installing = false
@@ -218,22 +175,6 @@ func (u *updateController) beginInstall(auto bool) error {
 		u.state.AvailableVersion = ""
 		u.state.Message = "Установка завершена. Если Sync не перезапустился, откройте его из меню «Пуск»."
 	}()
-	return nil
-}
-
-func (u *updateController) setAuto(enabled bool) error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
-	if !u.state.Installed || u.state.Installing {
-		return errors.New("Настройка автообновления сейчас недоступна.")
-	}
-	if err := saveAutoUpdate(u.prefsPath, enabled); err != nil {
-		return errors.New("Не удалось сохранить настройку автообновления.")
-	}
-	u.state.AutoEnabled = enabled
-	if enabled {
-		u.attempted = ""
-	}
 	return nil
 }
 
@@ -279,15 +220,6 @@ func (u *updateController) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				err = errors.New("Подтвердите установку обновления.")
 			} else {
 				err = u.beginInstall(false)
-			}
-		}
-	case "/updates/auto":
-		var body struct{ Enabled *bool }
-		if err = decodeBody(w, r, &body); err == nil {
-			if body.Enabled == nil {
-				err = errors.New("Укажите настройку обновления.")
-			} else {
-				err = u.setAuto(*body.Enabled)
 			}
 		}
 	default:

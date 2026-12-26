@@ -75,7 +75,8 @@ function stopWatching(message = ''): void {
 
 const validPreview = computed(() => Boolean(summary.value && reviewId.value))
 const pageUrl = computed(() => 'https://swimtab.ru/' + props.publication.id.split('/').map(encodeURIComponent).join('/') + '/athletes.html')
-const agentDownload = 'https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v0.3.0/SwimTab-Sync-Setup.exe'
+const agentVersion = '0.3.1'
+const agentDownload = `https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v${agentVersion}/SwimTab-Sync-Setup-${agentVersion}.exe`
 const agentUrl = 'http://127.0.0.1:18765/'
 
 function reset(): void {
@@ -423,7 +424,7 @@ async function pollFile(): Promise<void> {
         <button v-else type="button" class="primary-button maker-publish" disabled>Открыть SwimTab Sync</button>
         <div v-if="!demo" class="maker-agent-links maker-secondary-link">
           <p class="maker-muted maker-compact">Если программа ещё не установлена, скачайте установщик для Windows.</p>
-          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync 0.3.0 для Windows <IconArrowUpRight :size="14" /></a>
+          <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync {{ agentVersion }} для Windows <IconArrowUpRight :size="14" /></a>
         </div>
       </section>
 

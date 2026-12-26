@@ -97,7 +97,10 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - name: Build Windows executable
-        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '-s -w -H windowsgui -X main.agentVersion=0.3.0' -o SwimTab-Sync.exe .
+        run: |
+          version=$(cat VERSION)
+          go run github.com/tc-hib/go-winres@v0.3.3 make --arch amd64 --product-version "$version" --file-version "$version"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags '-s -w -H windowsgui' -o SwimTab-Sync.exe .
       - uses: actions/upload-artifact@v4
         with:
           name: SwimTab-Sync-windows-amd64
@@ -107,10 +110,11 @@ jobs:
     needs: syncagent
     runs-on: windows-latest
     timeout-minutes: 15
-    env:
-      INSTALLER_VERSION: '0.3.0'
     steps:
       - uses: actions/checkout@v7
+      - name: Read Sync release version
+        shell: pwsh
+        run: '"INSTALLER_VERSION=$((Get-Content syncagent/VERSION -Raw).Trim())" >> $env:GITHUB_ENV'
       - uses: actions/download-artifact@v4
         with:
           name: SwimTab-Sync-windows-amd64
@@ -139,12 +143,7 @@ jobs:
       - name: Compile Windows installer
         shell: pwsh
         run: |
-          $script = (Resolve-Path 'syncagent/installer/SwimTab-Sync.iss').Path
-          $source = (Resolve-Path 'installer-input/SwimTab-Sync.exe').Path
-          $output = Join-Path $env:GITHUB_WORKSPACE 'installer-output'
-          & $env:INNO_COMPILER "/DAppVersion=$env:INSTALLER_VERSION" "/DSourceExe=$source" "/DOutputDir=$output" $script
-          if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
-          if (!(Test-Path -LiteralPath (Join-Path $output 'SwimTab-Sync-Setup.exe'))) { throw 'Installer artifact missing' }
+          ./syncagent/installer/build.ps1 -Version $env:INSTALLER_VERSION -CompilerPath $env:INNO_COMPILER -SourceExe "$env:GITHUB_WORKSPACE/installer-input/SwimTab-Sync.exe" -OutputDir "$env:GITHUB_WORKSPACE/installer-output"
       - name: Smoke test install, upgrade and uninstall in clean Windows account
         shell: pwsh
         run: |
@@ -215,7 +214,7 @@ jobs:
           # to exercise Inno's upgrade path without fetching a prior release.
           & $env:INNO_COMPILER '/DAppVersion=0.2.5' "/DSourceExe=$source" "/DOutputDir=$oldOutput" $script
           if ($LASTEXITCODE -ne 0) { throw 'Previous-version test installer compilation failed' }
-          $oldSetup = Join-Path $oldOutput 'SwimTab-Sync-Setup.exe'
+          $oldSetup = Join-Path $oldOutput 'SwimTab-Sync-Setup-0.2.5.exe'
           $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
           Invoke-Silent $oldSetup ($silent + @('/TASKS=autostart,desktopicon'))
           Assert-Installed '0.2.5' $true
@@ -282,5 +281,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: SwimTab-Sync-Setup-windows-amd64
-          path: installer-output/SwimTab-Sync-Setup.exe
+          path: installer-output/SwimTab-Sync-Setup*.exe
           if-no-files-found: error

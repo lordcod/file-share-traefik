@@ -66,7 +66,7 @@ func syntheticUpdateClient(t *testing.T, metadata, exe []byte, redirect string) 
 		switch req.URL.String() {
 		case updateReleasesAPI:
 			return syntheticUpdateResponse(200, metadata, ""), nil
-		case updateAssetURL("swimtab-sync-v0.2.7"):
+		case updateAssetURL("swimtab-sync-v99.2.7"):
 			if redirect != "" {
 				return syntheticUpdateResponse(http.StatusFound, nil, redirect), nil
 			}
@@ -104,14 +104,14 @@ func TestUpdateStrictNumericSemverAndOrdering(t *testing.T) {
 func TestUpdateOnlyOfficialStableTaggedReleases(t *testing.T) {
 	exe := []byte("MZfake-install-payload")
 	metadata := syntheticReleaseJSON(
-		syntheticRelease("swimtab-sync-v0.2.7", exe),
+		syntheticRelease("swimtab-sync-v99.2.7", exe),
 		syntheticRelease("v123.0.0", exe),
-		syntheticRelease("swimtab-sync-v0.2.8-rc1", exe),
-		syntheticRelease("swimtab-sync-v0.2.10", exe),
+		syntheticRelease("swimtab-sync-v99.2.11-rc1", exe),
+		syntheticRelease("swimtab-sync-v99.2.10", exe),
 	)
 	client, requests := syntheticUpdateClient(t, metadata, exe, "")
 	got, err := checkOfficialUpdate(context.Background(), client)
-	if err != nil || got == nil || got.Version != "0.2.10" || got.Tag != "swimtab-sync-v0.2.10" ||
+	if err != nil || got == nil || got.Version != "99.2.10" || got.Tag != "swimtab-sync-v99.2.10" ||
 		got.SHA256 != syntheticUpdateDigest(exe) || got.Size != int64(len(exe)) || requests.Load() != 1 {
 		t.Fatalf("newest verified stable release wasn't selected: %+v %v", got, err)
 	}
@@ -156,7 +156,7 @@ func TestUpdateRejectsMissingDigestWrongURLAndOversizedAsset(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			candidate := syntheticRelease("swimtab-sync-v0.2.7", exe)
+			candidate := syntheticRelease("swimtab-sync-v99.2.7", exe)
 			mutate(candidate)
 			client, _ := syntheticUpdateClient(t, syntheticReleaseJSON(candidate), exe, "")
 			info, err := checkOfficialUpdate(context.Background(), client)
@@ -169,7 +169,7 @@ func TestUpdateRejectsMissingDigestWrongURLAndOversizedAsset(t *testing.T) {
 
 func TestUpdateDownloadBoundedPrivateAndHashVerified(t *testing.T) {
 	exe := []byte("MZthis is a synthetic setup, never executable")
-	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v0.2.7", exe))
+	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v99.2.7", exe))
 	client, requests := syntheticUpdateClient(t, metadata, exe, "https://release-assets.githubusercontent.com/github-production-release-asset/1/asset?token=fake")
 	info, err := checkOfficialUpdate(context.Background(), client)
 	if err != nil || info == nil {
@@ -180,7 +180,7 @@ func TestUpdateDownloadBoundedPrivateAndHashVerified(t *testing.T) {
 		t.Fatalf("official setup rejected: %v", err)
 	}
 	defer pkg.Cleanup()
-	if requests.Load() != 4 || pkg.Version != "0.2.7" || !strings.HasPrefix(pkg.dir, os.TempDir()) ||
+	if requests.Load() != 4 || pkg.Version != "99.2.7" || !strings.HasPrefix(pkg.dir, os.TempDir()) ||
 		pkg.path != filepath.Join(pkg.dir, updateSetupName) {
 		t.Fatalf("unexpected temp destination/download count: %+v (%d)", pkg, requests.Load())
 	}
@@ -200,7 +200,7 @@ func TestUpdateDownloadBoundedPrivateAndHashVerified(t *testing.T) {
 
 func TestUpdateNoUntrustedRedirectOrHTTPDowngrade(t *testing.T) {
 	exe := []byte("MZfake")
-	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v0.2.7", exe))
+	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v99.2.7", exe))
 	for _, bad := range []string{
 		"http://release-assets.githubusercontent.com/github-production-release-asset/1/data",
 		"https://evil.example/installer.exe",
@@ -230,7 +230,7 @@ func TestUpdateNoUntrustedRedirectOrHTTPDowngrade(t *testing.T) {
 
 func TestUpdateDoesNotTrustInfoSuppliedByUI(t *testing.T) {
 	exe := []byte("MZfake")
-	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v0.2.7", exe))
+	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v99.2.7", exe))
 	client, requests := syntheticUpdateClient(t, metadata, exe, "")
 	info, err := checkOfficialUpdate(context.Background(), client)
 	if err != nil || info == nil {
@@ -245,7 +245,7 @@ func TestUpdateDoesNotTrustInfoSuppliedByUI(t *testing.T) {
 
 func TestUpdateRejectsTruncatedAndTamperedPayload(t *testing.T) {
 	good := []byte("MZsource-setup")
-	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v0.2.7", good))
+	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v99.2.7", good))
 	for name, body := range map[string][]byte{
 		"truncated":   good[:len(good)-1],
 		"mismatch":    []byte("MZevil-exe-1"),
@@ -268,7 +268,7 @@ func TestUpdateRejectsTruncatedAndTamperedPayload(t *testing.T) {
 
 func TestUpdateInstallRequiresConsentAndIdleAgent(t *testing.T) {
 	exe := []byte("MZfake-setup")
-	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v0.2.7", exe))
+	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v99.2.7", exe))
 	client, _ := syntheticUpdateClient(t, metadata, exe, "")
 	info, err := checkOfficialUpdate(context.Background(), client)
 	if err != nil {
@@ -346,7 +346,7 @@ func TestUpdateInstallRequiresConsentAndIdleAgent(t *testing.T) {
 
 func TestUpdateInstallerFailureRestoresIdleState(t *testing.T) {
 	exe := []byte("MZfake-setup")
-	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v0.2.7", exe))
+	metadata := syntheticReleaseJSON(syntheticRelease("swimtab-sync-v99.2.7", exe))
 	client, _ := syntheticUpdateClient(t, metadata, exe, "")
 	info, _ := checkOfficialUpdate(context.Background(), client)
 	pkg, err := downloadOfficialUpdate(context.Background(), client, *info)
@@ -373,7 +373,7 @@ func TestUpdateCanceledDoesNotFetchOrLaunch(t *testing.T) {
 	if info, err := checkOfficialUpdate(ctx, client); info != nil || err == nil {
 		t.Fatal("cancelled update check unexpectedly succeeded")
 	}
-	_, err := downloadOfficialUpdate(ctx, client, UpdateInfo{Version: "0.2.7", Tag: "swimtab-sync-v0.2.7", Size: 1, SHA256: strings.Repeat("0", 64)})
+	_, err := downloadOfficialUpdate(ctx, client, UpdateInfo{Version: "99.2.7", Tag: "swimtab-sync-v99.2.7", Size: 1, SHA256: strings.Repeat("0", 64)})
 	if err == nil {
 		t.Fatal("cancelled download succeeded")
 	}

@@ -1,0 +1,12 @@
+{
+  "RT_GROUP_ICON": {"#1": {"0000": "sync.ico"}},
+  "RT_VERSION": {"#1": {"0000": {
+    "info": {"0409": {
+      "CompanyName": "SwimTab",
+      "ProductName": "SwimTab Sync",
+      "FileDescription": "SwimTab Sync",
+      "InternalName": "SwimTab Sync",
+      "OriginalFilename": "SwimTab-Sync.exe"
+    }}
+  }}}
+}
