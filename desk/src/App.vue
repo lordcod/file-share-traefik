@@ -6,7 +6,6 @@ import {
   IconCircleCheck as CheckCircle2,
   IconChevronDown as ChevronDown,
   IconChevronRight as ChevronRight,
-  IconClock as Clock3,
   IconCopy as Copy,
   IconInfoCircle as Info,
   IconRefresh as RefreshCcw,
@@ -18,7 +17,6 @@ import {
   IconLogout,
   IconFolder,
   IconFile,
-  IconSettings,
 } from '@tabler/icons-vue'
 import {
   TabsContent,
@@ -30,7 +28,6 @@ import AccessMatrix from './components/AccessMatrix.vue'
 import LiveAccessMatrix from './components/LiveAccessMatrix.vue'
 import EventsDemo from './components/EventsDemo.vue'
 import AthleteGenerator from './components/AthleteGenerator.vue'
-import SystemSettings from './components/SystemSettings.vue'
 import { api, ApiError, demoMode, errorText, onUnauthorized, readList, setCsrf, type FileEntry, type Session, type User } from './api'
 import {
   CATALOG_URL,
@@ -41,11 +38,11 @@ import {
   type Competition,
 } from './catalog'
 
-type Screen = 'publications' | 'access' | 'events' | 'settings'
+type Screen = 'publications' | 'access' | 'events'
 
 function screenFromHash(): Screen {
   const hash = window.location.hash.slice(1)
-  return hash === 'access' || hash === 'events' || hash === 'settings' ? hash : 'publications'
+  return hash === 'access' || hash === 'events' ? hash : 'publications'
 }
 
 const screen = ref<Screen>(screenFromHash())
@@ -56,6 +53,7 @@ const catalogError = ref('')
 const search = ref('')
 const yearFilter = ref('all')
 const seriesFilter = ref('all')
+const inspector = ref<HTMLElement | null>(null)
 const selectedId = ref<string | null>(null)
 const copying = ref('')
 const user = ref<User | null>(null)
@@ -65,7 +63,6 @@ const authError = ref('')
 const username = ref('')
 const password = ref('')
 const canManage = computed(() => demoMode || user.value?.role === 'admin')
-const canSettings = computed(() => !demoMode && user.value?.role === 'admin')
 const authenticated = computed(() => demoMode || !!user.value)
 const files = ref<FileEntry[]>([])
 const filePath = ref('')
@@ -130,7 +127,7 @@ async function loadCatalog(): Promise<void> {
 function onHashChange(): void {
   const target = screenFromHash()
   if (target !== 'access') focusedPublication.value = null
-  screen.value = (target === 'access' && !canManage.value) || (target === 'settings' && !canSettings.value) ? 'publications' : target
+  screen.value = target === 'access' && !canManage.value ? 'publications' : target
 }
 
 function clearSession(): void {
@@ -204,7 +201,10 @@ async function loadFiles(path: string): Promise<void> {
   } catch (error) { if (!controller.signal.aborted) filesError.value = errorText(error) }
   finally { if (!controller.signal.aborted) filesLoading.value = false }
 }
-watch(selectedId, (id) => { void loadFiles(id ? '/' + id : '') })
+watch(selectedId, (id) => {
+  inspector.value?.scrollTo(0, 0)
+  void loadFiles(id ? '/' + id : '')
+})
 function directory(entry: FileEntry): boolean { return entry.is_dir === true || entry.type === 'directory' || entry.type === 'dir' }
 function upDirectory(): void {
   const parent = filePath.value.replace(/\/$/, '').split('/').slice(0, -1).join('/')
@@ -233,7 +233,7 @@ async function copyText(value: string): Promise<void> {
 }
 
 function navigateTo(target: Screen, preserveFocus = false): void {
-  if ((target === 'access' && !canManage.value) || (target === 'settings' && !canSettings.value)) return
+  if (target === 'access' && !canManage.value) return
   if (!preserveFocus) focusedPublication.value = null
   screen.value = target
   window.location.hash = target === 'publications' ? '' : target
@@ -291,7 +291,7 @@ function goToAccessForSelected(): void {
       </template>
     </div>
   </div>
-  <div v-else class="desk-shell">
+  <div v-else class="desk-shell" :class="{ 'publications-shell': screen === 'publications' }">
     <header class="topbar">
       <div class="topbar-inner">
         <a class="brand-lockup" href="#" aria-label="SwimTab Panel — публикации" @click.prevent="navigateTo('publications')">
@@ -304,7 +304,6 @@ function goToAccessForSelected(): void {
           <button type="button" :class="{ active: screen === 'publications' }" :aria-current="screen === 'publications' ? 'page' : undefined" @click="navigateTo('publications')"><IconSwimming :size="18" :stroke="1.7" /> Публикации</button>
           <button v-if="canManage" type="button" :class="{ active: screen === 'access' }" :aria-current="screen === 'access' ? 'page' : undefined" @click="navigateTo('access')"><IconKey :size="18" :stroke="1.7" /> Доступы</button>
           <button type="button" :class="{ active: screen === 'events' }" :aria-current="screen === 'events' ? 'page' : undefined" @click="navigateTo('events')"><IconHistory :size="18" :stroke="1.7" /> События</button>
-          <button v-if="canSettings" type="button" :class="{ active: screen === 'settings' }" :aria-current="screen === 'settings' ? 'page' : undefined" @click="navigateTo('settings')"><IconSettings :size="18" :stroke="1.7" /> Системные параметры</button>
         </nav>
 
         <div class="topbar-end">
@@ -386,7 +385,7 @@ function goToAccessForSelected(): void {
             </div>
           </section>
 
-          <aside class="inspector" aria-label="Подробности публикации">
+          <aside ref="inspector" class="inspector" aria-label="Подробности публикации">
             <template v-if="selected">
               <div class="inspector-top">
                 <div class="inspector-number">{{ selected.year }} <span>/</span> {{ selected.series }} <span>/</span> {{ selected.code }}</div>
@@ -394,37 +393,40 @@ function goToAccessForSelected(): void {
                 <div class="catalog-indicator"><CheckCircle2 :size="15" /> {{ isSample ? 'Пример из каталога' : 'Есть в публичном каталоге' }}</div>
               </div>
 
-              <TabsRoot class="inspector-tabs" default-value="details">
+              <TabsRoot class="inspector-tabs" default-value="details" @update:model-value="inspector?.scrollTo(0, 0)">
                 <TabsList class="inspector-tab-list" aria-label="Сведения о публикации">
                   <TabsTrigger value="details">Сведения</TabsTrigger>
                   <TabsTrigger value="permissions">Доступ</TabsTrigger>
                   <TabsTrigger v-if="canManage" value="athletes">Мой старт</TabsTrigger>
                 </TabsList>
-                <TabsContent value="details" class="inspector-content">
-                  <div class="detail-item">
-                    <span class="detail-label">ПУБЛИЧНЫЙ АДРЕС</span>
+                <TabsContent value="details" class="inspector-content publication-details">
+                  <div class="publication-address">
                     <a class="detail-link" :href="publicationUrl(selected)" target="_blank" rel="noopener noreferrer">Открыть результат <ArrowUpRight :size="15" /></a>
+                    <div class="path-copy">
+                      <code>/{{ selected.id }}/index.html</code>
+                      <button type="button" aria-label="Скопировать путь" title="Скопировать путь" @click="copyText(`/${selected.id}/index.html`)"><Copy :size="16" /></button>
+                    </div>
                   </div>
-                  <div class="detail-item">
-                    <span class="detail-label">ПУТЬ ПУБЛИКАЦИИ</span>
-                    <div class="path-copy"><code>/{{ selected.id }}/index.html</code><button type="button" aria-label="Скопировать путь" @click="copyText(`/${selected.id}/index.html`)"><Copy :size="15" /></button></div>
-                  </div>
-                  <div class="detail-item">
-                    <span class="detail-label">ОБНОВЛЕНО В SPLASH HTML</span>
-                    <div class="detail-value"><Clock3 :size="15" /> {{ sourceTimeText(selected.sourceUpdatedAtLocal) }}</div>
-                  </div>
-                  <div class="detail-item">
-                    <span class="detail-label">ПОСЛЕДНЯЯ ЗАГРУЗКА ПО FTP</span>
-                    <div class="detail-value">{{ selected.last_publisher ? `Пользователь: ${selected.last_publisher}` : 'Нет данных о загрузившем пользователе' }}</div>
-                    <p v-if="publishTimeText(selected.last_published_at)" class="detail-footnote">{{ publishTimeText(selected.last_published_at) }}</p>
-                  </div>
-                  <div class="detail-item">
-                    <span class="detail-label">ПОСЛЕДНЕЕ ИЗМЕНЕНИЕ НА FTP</span>
-                    <div class="detail-value"><Clock3 :size="15" /> {{ publishTimeText(selected.last_changed_at) || 'Нет данных в журнале FTP' }}</div>
-                    <p v-if="selected.last_changed_by" class="detail-footnote">Пользователь: {{ selected.last_changed_by }}</p>
-                  </div>
-                  <div class="detail-item last-item">
-                    <span class="detail-label">ФАЙЛЫ В ПАПКЕ</span>
+                  <dl class="publication-facts">
+                    <div>
+                      <dt>Обновление Splash HTML</dt>
+                      <dd>{{ sourceTimeText(selected.sourceUpdatedAtLocal) }}</dd>
+                    </div>
+                    <div>
+                      <dt>Последняя загрузка по FTP</dt>
+                      <dd>{{ publishTimeText(selected.last_published_at) || 'Время неизвестно' }}
+                        <small>{{ selected.last_publisher || 'Пользователь неизвестен' }}</small>
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Последнее изменение на FTP</dt>
+                      <dd>{{ publishTimeText(selected.last_changed_at) || 'Нет данных в журнале FTP' }}
+                        <small v-if="selected.last_changed_by">{{ selected.last_changed_by }}</small>
+                      </dd>
+                    </div>
+                  </dl>
+                  <div class="publication-files">
+                    <h3>Файлы в папке</h3>
                     <button v-if="!demoMode && filePath && filePath !== '/' + selected.id" type="button" class="quiet-link" @click="upDirectory">← Назад</button>
                     <p v-if="demoMode" class="detail-empty">В демо файлы не загружаются.</p>
                     <p v-else-if="filesLoading" class="detail-empty">Загрузка файлов…</p>
@@ -463,12 +465,6 @@ function goToAccessForSelected(): void {
         <LiveAccessMatrix v-else :competitions="competitions" :focus-publication="focusedPublication" :current-user-id="user?.id" />
       </main>
 
-      <main v-else-if="screen === 'settings' && canSettings" class="page-body" aria-labelledby="page-title">
-        <div class="page-heading compact-heading">
-          <div><h1 id="page-title">Системные параметры</h1><p class="lead">Общие настройки SwimTab Panel.</p></div>
-        </div>
-        <SystemSettings />
-      </main>
       <main v-else class="page-body events-page" aria-labelledby="page-title">
         <div class="page-heading compact-heading">
           <div>

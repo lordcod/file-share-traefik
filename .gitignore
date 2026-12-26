@@ -7,6 +7,8 @@ private/
 *.sqlite3-shm
 .qa-venv/
 .deploy/
+.pytest_cache/
+.date-sort-stage/
 __pycache__/
 *.py[cod]
 syncagent/*.exe

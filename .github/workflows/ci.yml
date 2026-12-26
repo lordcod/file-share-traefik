@@ -81,7 +81,6 @@ jobs:
             sleep 1
           done
           npm run smoke:athlete-panel
-          node tests/athlete-live-panel-smoke.mjs
 
   syncagent:
     runs-on: ubuntu-latest

@@ -419,15 +419,12 @@ async function pollFile(): Promise<void> {
     <template v-else>
       <section class="maker-step" aria-labelledby="maker-agent-heading">
         <h4 id="maker-agent-heading">Подключить SwimTab Sync</h4>
-        <p class="maker-muted maker-compact">Запустите Live Info и SwimTab Sync на компьютере с Meet Manager. Войдите с логином и паролем FTP. Sync найдёт доступное соревнование по названию и датам. Проверьте адрес и запустите синхронизацию.</p>
         <a v-if="!demo" class="primary-button maker-publish maker-primary-link" :href="agentUrl" target="_blank" rel="noopener noreferrer">Открыть SwimTab Sync <IconArrowUpRight :size="15" /></a>
         <button v-else type="button" class="primary-button maker-publish" disabled>Открыть SwimTab Sync</button>
         <div v-if="!demo" class="maker-agent-links maker-secondary-link">
-          <p class="maker-muted maker-compact">Если программа ещё не установлена, скачайте установщик для Windows.</p>
           <a :href="agentDownload" target="_blank" rel="noopener noreferrer">Скачать SwimTab Sync {{ agentVersion }} для Windows <IconArrowUpRight :size="14" /></a>
         </div>
       </section>
-
 
       <details class="maker-details">
         <summary>Технические данные</summary>

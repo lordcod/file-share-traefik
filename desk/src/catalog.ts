@@ -74,7 +74,8 @@ export async function fetchCatalog(signal?: AbortSignal): Promise<Catalog> {
 export function sourceTimeText(value: string | null): string {
   if (!value) return 'Не указано в HTML'
   // The source doesn't specify a timezone: show the literal local clock reading.
-  return value.replace('T', ' ').slice(0, 16)
+  const local = value.replace('T', ' ').slice(0, 16)
+  return local.replace(/^(\d{4})-(\d{2})-(\d{2}) /, '$3.$2.$1, ')
 }
 
 export function publishTimeText(value?: string | null): string {

@@ -21,6 +21,11 @@ desk/.env.*
 **/.pytest_cache/
 **/.venv/
 .qa-venv/
+.deploy/
+.date-sort-stage/
+syncagent/installer/output/
+syncagent/*.exe
+syncagent/*.syso
 **/node_modules/
 **/.mypy_cache/
 **/.ruff_cache/

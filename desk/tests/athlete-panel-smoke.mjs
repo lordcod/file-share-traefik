@@ -53,6 +53,15 @@ try {
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
   await page.getByRole('tab', { name: 'Мой старт' }).click()
   await page.getByText('Страница ещё не опубликована').waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Системные параметры' }).count(), 0)
+  await page.getByRole('button', { name: /Непрерывно Live Info/ }).click()
+  assert.equal(await page.getByRole('link', { name: 'Открыть SwimTab Sync' }).getAttribute('href'),
+    'http://127.0.0.1:18765/')
+  const download = page.getByRole('link', { name: /Скачать SwimTab Sync/ })
+  const version = (await download.innerText()).match(/\d+\.\d+\.\d+/)[0]
+  assert.equal(await download.getAttribute('href'),
+    `https://github.com/lordcod/file-share-traefik/releases/download/swimtab-sync-v${version}/SwimTab-Sync-Setup-${version}.exe`)
+  await page.getByRole('button', { name: /Из файла LENEX/ }).click()
   assert.equal(await page.getByRole('button', { name: 'Опубликовать страницу' }).count(), 0)
   await page.getByLabel('Выбрать файл LENEX').setInputFiles({ name: 'first.lef', mimeType: 'application/xml', buffer: Buffer.from('version 1') })
   await page.getByText('25.12.2026 · Казань').waitFor()
@@ -62,7 +71,7 @@ try {
   await page.getByText('Текущий источник:').waitFor()
   assert.equal(publications, 1)
   assert.equal(await page.getByRole('link', { name: 'Открыть', exact: true }).count(), 1)
-  // A configured event key must not prevent a manual or watched LENEX update.
+  // An existing Sync connection must survive LENEX updates.
   connected = true
   await page.getByRole('button', { name: 'Обновить состояние' }).click()
   await page.getByText('Автообновление файла (по желанию)', { exact: true }).click()
@@ -70,7 +79,7 @@ try {
   await page.getByText('25.12.2026 · Казань').waitFor()
   await Promise.all([
     page.waitForEvent('dialog').then(dialog => {
-      assert.match(dialog.message(), /Ключ подключения сохранится/)
+      assert.match(dialog.message(), /SwimTab Sync продолжает работать/)
       return dialog.accept()
     }),
     page.getByRole('button', { name: 'Обновить страницу', exact: true }).click(),
@@ -102,7 +111,7 @@ try {
   assert.equal(publications, 3, 'Changed competition must never be published')
   assert.ok(await page.locator('.athlete-maker').evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Narrow panel must not overflow')
   assert.deepEqual(issues, [])
-  console.log('Panel: LENEX preserves connection, watched file updates with configured key, actual Live Info source stops watcher, changed competition rejected, narrow layout')
+  console.log('Panel: LENEX preserves connection, watched file updates with Sync connected, actual Live Info source stops watcher, changed competition rejected, narrow layout')
 } finally {
   await browser.close()
 }

@@ -1,8 +1,24 @@
 # SwimTab file publications behind Traefik
 
+## Где что находится
+
+| Задача | Каталог |
+| --- | --- |
+| Изменить интерфейс панели | `desk/src/` |
+| Изменить страницу «Мой старт» | `backend/athlete_pages/` |
+| Изменить API и права доступа | `backend/`, `shared/` |
+| Собрать приложение и установщик Windows | [syncagent/](syncagent/README.md) |
+| Настроить FTP, каталог и выдачу файлов | `ftp/`, `catalog/`, `nginx/` |
+| Настроить контейнер панели и прокси API | `panel/` |
+| Обслуживать сервер и резервные копии | [docs/panel-operations.md](docs/panel-operations.md), `scripts/`, `systemd/` |
+
+Проверки лежат рядом с кодом. В `desk/tests/` находятся браузерные сценарии, в `backend/tests/` и `ftp/tests/` — проверки Python. Файлы `*_test.go` проверяют Sync и не входят в EXE. [Конфигурация CI](.github/workflows/ci.yml) показывает, какие проверки выполняются на GitHub.
+
+В `incident/` собраны материалы сетевого инцидента. [Переход на S3](docs/s3-proposal.md) пока остаётся предложением.
+
 ## SwimTab Panel
 
-Новая вкладка **«Мой старт»** умеет создавать `athletes.html` непосредственно рядом с оригинальным `index.html` выбранного соревнования. LENEX разбирает `LenexPy`, страницу формирует независимый production-модуль с Jinja2 (`backend/athlete_pages/`). Прототипы из `design/` в генерации не участвуют. Обзор работы, структура модулей, тесты и требования к файловым правам — [docs/athletes-page.md](docs/athletes-page.md).
+Вкладка **«Мой старт»** создаёт `athletes.html` непосредственно рядом с оригинальным `index.html` выбранного соревнования. LENEX разбирает `LenexPy`, страницу формирует независимый production-модуль с Jinja2 (`backend/athlete_pages/`). Обзор работы, структура модулей, тесты и требования к файловым правам — [docs/athletes-page.md](docs/athletes-page.md).
 
 **[panel.swimtab.ru](https://panel.swimtab.ru)** — закрытая панель управления
 публикациями и FTP-доступами. В одном `docker-compose.yml` работают
